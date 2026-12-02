@@ -1,0 +1,102 @@
+{
+  "name": "Hermes Cockpit – E-Mail-Ingestion (IMAP → /api/ingest/email)",
+  "nodes": [
+    {
+      "parameters": {
+        "mailbox": "INBOX",
+        "postProcessAction": "nothing",
+        "options": {
+          "allowUnauthorizedCerts": false
+        }
+      },
+      "id": "imap-trigger-1",
+      "name": "IMAP E-Mail Trigger",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "credentials": {
+        "imap": {
+          "id": "CONFIGURE_IN_N8N",
+          "name": "Privates E-Mail-Postfach (IMAP)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst headers = item.headers || {};\nconst rawMessageId = item.messageId || headers['message-id'] || `imap-${Date.now()}`;\nconst cleanMessageId = String(rawMessageId).replace(/[<>]/g, '').trim();\nconst inReplyTo = headers['in-reply-to'] ? String(headers['in-reply-to']).replace(/[<>]/g, '').trim() : undefined;\nconst rawRefs = headers['references'] ? String(headers['references']).split(/\\s+/).map(r => r.replace(/[<>]/g, '').trim()).filter(Boolean) : [];\nconst threadId = rawRefs[0] || inReplyTo || cleanMessageId;\n\nreturn [{\n  json: {\n    messageId: cleanMessageId,\n    threadId,\n    inReplyTo,\n    references: rawRefs,\n    sender: item.from?.value?.[0]?.address || item.from?.text || 'unknown@example.local',\n    subject: item.subject || '(Kein Betreff)',\n    body: item.text || item.textPlain || item.html || '',\n    receivedAt: item.date ? new Date(item.date).toISOString() : new Date().toISOString(),\n    sourceChannel: 'n8n'\n  }\n}];"
+      },
+      "id": "normalize-email-2",
+      "name": "E-Mail & Thread-Header normalisieren",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [480, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{$env.HERMES_COCKPIT_URL || 'http://hermes-cockpit:3000'}}/api/ingest/email",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{$env.N8N_SERVICE_TOKEN}}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 15000,
+          "retry": {
+            "enabled": true,
+            "maxTries": 3,
+            "waitBetweenTries": 3000
+          }
+        }
+      },
+      "id": "hermes-ingest-3",
+      "name": "An Hermes Cockpit (/api/ingest/email) senden",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [760, 300]
+    }
+  ],
+  "connections": {
+    "IMAP E-Mail Trigger": {
+      "main": [
+        [
+          {
+            "node": "E-Mail & Thread-Header normalisieren",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "E-Mail & Thread-Header normalisieren": {
+      "main": [
+        [
+          {
+            "node": "An Hermes Cockpit (/api/ingest/email) senden",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "hermes-cockpit-v0.2"
+  }
+}

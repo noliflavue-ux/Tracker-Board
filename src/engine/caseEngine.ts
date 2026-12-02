@@ -6,12 +6,15 @@ import type {
   AuditLogEntry,
   CaseDeadline,
   CaseEvent,
+  CaseItem,
   CaseRecord,
   CaseTypeId,
   HermesDatabaseState,
+  PaperlessDocLink,
   PermissionTier,
   ProcessingStatus,
   Responsibility,
+  SourceEvidence,
   Urgency,
   VikunjaTaskLink,
 } from './types';
@@ -83,7 +86,9 @@ export interface CreateCaseInput {
   nextStep?: string;
   waitingOnParty?: string;
   metadata?: CaseRecord['metadata'];
+  items?: Array<Omit<CaseItem, 'id'> & { id?: string }>;
   deadlines?: Array<Omit<CaseDeadline, 'id'>>;
+  relatedCaseIds?: string[];
   actor?: 'Mensch' | 'Hermes' | 'MCP';
 }
 
@@ -129,8 +134,22 @@ export function createCase(state: HermesDatabaseState, input: CreateCaseInput): 
     ...d,
     id: `dl-${id}-${idx + 1}`,
   }));
+  const items: CaseItem[] = (input.items ?? []).map((it, idx) => ({
+    ...it,
+    id: it.id || `item-${id}-${idx + 1}`,
+  }));
 
   const followUpDate = new Date(Date.now() + def.defaultFollowUpDays * 86400_000).toISOString();
+
+  const linkedCandidates = new Set<string>(
+    (input.relatedCaseIds ?? []).filter((rid): rid is string => typeof rid === 'string' && rid.trim().length > 0)
+  );
+  if (input.metadata?.linkedOrderCaseId) {
+    linkedCandidates.add(input.metadata.linkedOrderCaseId);
+  }
+  const resolvedRelatedIds = Array.from(linkedCandidates)
+    .map((rid) => next.cases.find((existing) => existing.id === rid || existing.caseNumber === rid)?.id)
+    .filter((rid): rid is string => Boolean(rid));
 
   const newCase: CaseRecord = {
     id,
@@ -149,11 +168,11 @@ export function createCase(state: HermesDatabaseState, input: CreateCaseInput): 
     waitingOnParty: input.waitingOnParty ?? input.metadata?.merchant ?? input.metadata?.institution,
     nextFollowUpAt: followUpDate,
     metadata: input.metadata ?? {},
-    items: [],
+    items,
     deadlines,
     events: [
       {
-        id: `ev-${Date.now()}`,
+        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         caseId: id,
         type: 'case.created',
         timestamp: now,
@@ -165,25 +184,33 @@ export function createCase(state: HermesDatabaseState, input: CreateCaseInput): 
     ],
     sources: [
       {
-        id: `src-${Date.now()}`,
+        id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         sourceId: `manual-${id}`,
         sourceType: 'manual',
         receivedAt: now,
         excerpt: input.description.trim() || input.title.trim(),
         extractedField: 'title',
         extractedValue: input.title.trim(),
-        extractionMethod: actor === 'Mensch' ? 'manual' : 'local_llm_stage1',
+        extractionMethod: actor === 'Mensch' ? 'manual' : 'deterministic',
         validated: true,
       },
     ],
     taskLinks: [],
     documentLinks: [],
-    relatedCaseIds: [],
+    relatedCaseIds: resolvedRelatedIds,
     version: 1,
     createdAt: now,
     updatedAt: now,
     isTestData: false,
   };
+
+  for (const relId of resolvedRelatedIds) {
+    const parent = next.cases.find((existing) => existing.id === relId);
+    if (parent && !parent.relatedCaseIds.includes(newCase.id)) {
+      parent.relatedCaseIds = [...parent.relatedCaseIds, newCase.id];
+      parent.updatedAt = now;
+    }
+  }
 
   next.cases.unshift(newCase);
   appendAudit(next, {
@@ -573,20 +600,70 @@ export function decideApproval(
 export function ingestEmailIntoInbox(
   state: HermesDatabaseState,
   payload: IncomingEmailPayload
-): EngineResult<{ deduplicated: boolean; proposalId?: string; reason: string; queuedOffline?: boolean }> {
+): EngineResult<{
+  deduplicated: boolean;
+  proposalId?: string;
+  jobId?: string;
+  autoApplied?: boolean;
+  reason: string;
+  queuedOffline?: boolean;
+}> {
   const next = cloneState(state);
+
+  // Deduplication check BEFORE queueing offline so repeated emails never spam the queue
+  if (next.processedMessageIds.includes(payload.messageId)) {
+    return {
+      ok: true,
+      state,
+      data: {
+        deduplicated: true,
+        reason: `Dublettenprüfung: Nachricht ${payload.messageId} wurde bereits verarbeitet.`,
+      },
+    };
+  }
 
   // Check Local-First AI provider availability for non-rule steps
   const aiCheck = resolveAiProvider(next.settings, 'classification');
-  if (!aiCheck.allowed && !payload.rawLlmJsonOverride) {
+  if (!aiCheck.allowed && !payload.rawLlmJsonOverride && !payload.llmExtraction) {
     const now = new Date().toISOString();
+    const jobId = `job-email-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const idempotencyKey = `ollama_extract:${payload.messageId}`;
+    const existingQueued = next.jobs.find((j) => j.idempotencyKey === idempotencyKey);
+    if (existingQueued) {
+      return {
+        ok: true,
+        state: next,
+        data: {
+          deduplicated: true,
+          jobId: existingQueued.id,
+          reason: `Nachricht ${payload.messageId} befindet sich bereits in der dauerhaften Warteschlange.`,
+          queuedOffline: true,
+        },
+      };
+    }
+
+    // Store FULL persistent payload so the background worker can execute real processing after restart/recovery!
     next.jobs.unshift({
-      id: `job-${Date.now()}`,
+      id: jobId,
       kind: 'ollama_extract',
       status: 'queued',
+      idempotencyKey,
       attempts: 0,
       maxAttempts: 5,
       payloadSummary: `E-Mail „${payload.subject}“ wartet auf lokale KI (${next.settings.aiOperatingMode})`,
+      payloadJson: {
+        messageId: payload.messageId,
+        threadId: payload.threadId ?? null,
+        inReplyTo: payload.inReplyTo ?? null,
+        references: payload.references ?? [],
+        sender: payload.sender,
+        subject: payload.subject,
+        body: payload.body,
+        receivedAt: payload.receivedAt,
+        sourceChannel: payload.sourceChannel ?? 'api',
+      },
+      sourceRef: `email:${payload.messageId}`,
+      nextRunAt: now,
       lastError: aiCheck.reason,
       createdAt: now,
       updatedAt: now,
@@ -603,7 +680,7 @@ export function ingestEmailIntoInbox(
     return {
       ok: true,
       state: next,
-      data: { deduplicated: false, reason: aiCheck.reason, queuedOffline: true },
+      data: { deduplicated: false, jobId, reason: aiCheck.reason, queuedOffline: true },
     };
   }
 
@@ -617,9 +694,12 @@ export function ingestEmailIntoInbox(
   }
 
   next.processedMessageIds.push(payload.messageId);
+  let workingState = next;
+  let autoApplied = false;
+
   if (outcome.proposal) {
-    next.aiInbox.unshift(outcome.proposal);
-    appendAudit(next, {
+    workingState.aiInbox.unshift(outcome.proposal);
+    appendAudit(workingState, {
       actor: 'Hermes',
       action: outcome.proposal.validationStatus === 'prompt_injection_blocked' ? 'security.quarantine' : 'email.ingest',
       targetType: outcome.proposal.validationStatus === 'prompt_injection_blocked' ? 'security' : 'case',
@@ -628,26 +708,153 @@ export function ingestEmailIntoInbox(
       tier: 1,
       outcome: outcome.proposal.validationStatus === 'prompt_injection_blocked' ? 'blocked' : 'allowed',
     });
+
+    // Controlled opt-in auto-apply ONLY when Shadow Mode is OFF AND autoApplyLowRiskUpdates is explicitly ON
+    const lowRiskEligible = Boolean(outcome.proposal.extractedJson.low_risk_auto_apply_eligible);
+    if (
+      !workingState.settings.shadowModeEnabled &&
+      workingState.settings.autoApplyLowRiskUpdates &&
+      workingState.settings.aiWritesEnabled &&
+      lowRiskEligible &&
+      outcome.proposal.validationStatus === 'valid'
+    ) {
+      const applied = decideAiProposal(workingState, {
+        proposalId: outcome.proposal.id,
+        decision: 'accepted',
+        actor: 'Hermes',
+        decidedBy: 'hermes:auto_low_risk',
+      });
+      if (applied.ok) {
+        workingState = applied.state;
+        autoApplied = true;
+      }
+    }
   }
 
   return {
     ok: true,
-    state: next,
+    state: workingState,
     data: {
       deduplicated: false,
       proposalId: outcome.proposal?.id,
-      reason: outcome.reason,
+      autoApplied,
+      reason: autoApplied
+        ? `${outcome.reason} (Risikoarme Änderung automatisch über zentrale Geschäftslogik übernommen.)`
+        : outcome.reason,
     },
   };
 }
 
+function applyItemAndShipmentUpdates(
+  target: CaseRecord,
+  proposedStatus: string | null,
+  trackingNumber: string | null
+): void {
+  if (trackingNumber) {
+    target.metadata.trackingNumbers = Array.from(
+      new Set([...(target.metadata.trackingNumbers ?? []), trackingNumber])
+    );
+  }
+  if (!proposedStatus || target.items.length === 0) return;
+
+  if (proposedStatus === 'shipped') {
+    for (const item of target.items) {
+      if (item.status === 'ordered') {
+        item.status = 'shipped';
+        if (trackingNumber && !item.shipmentRef) item.shipmentRef = trackingNumber;
+      }
+    }
+  } else if (proposedStatus === 'partially_shipped') {
+    const firstOrdered = target.items.find((i) => i.status === 'ordered');
+    if (firstOrdered) {
+      firstOrdered.status = 'shipped';
+      if (trackingNumber) firstOrdered.shipmentRef = trackingNumber;
+    }
+  } else if (proposedStatus === 'delivered') {
+    for (const item of target.items) {
+      if (item.status !== 'returned' && item.status !== 'complaint') {
+        item.status = 'delivered';
+        item.deliveredQuantity = item.quantity;
+        if (trackingNumber && !item.shipmentRef) item.shipmentRef = trackingNumber;
+      }
+    }
+  } else if (proposedStatus === 'partially_delivered') {
+    const matching =
+      (trackingNumber && target.items.find((i) => i.shipmentRef === trackingNumber && i.deliveredQuantity < i.quantity)) ||
+      target.items.find((i) => i.deliveredQuantity < i.quantity);
+    if (matching) {
+      matching.status = 'delivered';
+      matching.deliveredQuantity = matching.quantity;
+      if (trackingNumber && !matching.shipmentRef) matching.shipmentRef = trackingNumber;
+    }
+  }
+}
+
+function buildDeadlinesFromObligations(
+  obligations: string[],
+  detectedDeadline: string | undefined,
+  sourceMessageId: string
+): Array<Omit<CaseDeadline, 'id'>> {
+  const defaultDue = detectedDeadline ?? new Date(Date.now() + 7 * 86400_000).toISOString();
+  if (obligations.length === 0) {
+    if (!detectedDeadline) return [];
+    return [
+      {
+        title: 'Erkannte Frist aus E-Mail',
+        dueAt: detectedDeadline,
+        kind: 'general',
+        completed: false,
+        confirmedByHuman: false,
+        sourceId: sourceMessageId,
+      },
+    ];
+  }
+  return obligations.slice(0, 6).map((ob) => ({
+    title: ob.length > 140 ? `${ob.slice(0, 137)}…` : ob,
+    dueAt: defaultDue,
+    kind: /überweis|zahl|rechnung/i.test(ob)
+      ? 'payment'
+      : /anmeld|einverständnis|unterschreib/i.test(ob)
+      ? 'registration'
+      : /zählerstand/i.test(ob)
+      ? 'meter'
+      : 'general',
+    completed: false,
+    confirmedByHuman: false,
+    sourceId: sourceMessageId,
+  }));
+}
+
+/**
+ * Unified, idempotent AI proposal acceptance.
+ * CRITICAL P0 #4:
+ * - NEVER mutates workflowState directly; ALWAYS routes state transitions through advanceCaseWorkflow()!
+ * - Blocks repeated acceptance of an already-decided proposal.
+ * - Handles simultaneous confirmation emails for a not-yet-created order without creating duplicates.
+ * - Updates items, shipments, deadlines for multiple obligations, and full audit/event trail.
+ */
 export function decideAiProposal(
   state: HermesDatabaseState,
-  params: { proposalId: string; decision: 'accepted' | 'rejected' }
+  params: {
+    proposalId: string;
+    decision: 'accepted' | 'rejected';
+    actor?: 'Mensch' | 'Hermes' | 'MCP';
+    decidedBy?: string;
+  }
 ): EngineResult {
-  const next = cloneState(state);
-  const proposal = next.aiInbox.find((p) => p.id === params.proposalId);
+  const actor = params.actor ?? 'Mensch';
+  let working = cloneState(state);
+  const proposal = working.aiInbox.find((p) => p.id === params.proposalId);
   if (!proposal) return { ok: false, state, error: 'KI-Vorschlag nicht gefunden.' };
+
+  // Strict protection against repeated acceptance/rejection
+  if (proposal.status === 'accepted' || proposal.status === 'rejected') {
+    return {
+      ok: false,
+      state,
+      error: `KI-Vorschlag „${proposal.subject}“ wurde bereits entschieden (Status: ${proposal.status}). Wiederholte Verarbeitung blockiert.`,
+    };
+  }
 
   if (proposal.validationStatus === 'prompt_injection_blocked' && params.decision === 'accepted') {
     return {
@@ -657,84 +864,210 @@ export function decideAiProposal(
     };
   }
 
+  const now = new Date().toISOString();
   proposal.status = params.decision;
+  proposal.decidedAt = now;
+  proposal.decidedBy = params.decidedBy ?? actor;
 
-  if (params.decision === 'accepted') {
-    const ext = proposal.extractedJson;
-    if (proposal.proposedAction === 'update_case' && proposal.targetCaseId) {
-      const target = next.cases.find((c) => c.id === proposal.targetCaseId);
-      if (target) {
-        const now = new Date().toISOString();
-        target.sources.unshift({
-          id: `src-${Date.now()}`,
-          sourceId: proposal.id,
-          sourceType: 'email',
-          messageId: proposal.messageId,
-          receivedAt: proposal.receivedAt,
-          excerpt: proposal.evidenceExcerpt,
-          extractedField: 'proposed_status',
-          extractedValue: String(ext.proposed_status ?? proposal.classification),
-          extractionMethod: 'local_llm_stage1',
-          modelName: proposal.modelUsed,
-          promptVersion: 'v1.0',
-          validated: true,
-        });
-        target.events.unshift({
-          id: `ev-${Date.now()}`,
-          caseId: target.id,
-          type: 'email.linked',
-          timestamp: now,
-          eventOccurredAt: proposal.receivedAt,
-          actor: 'Hermes',
-          title: `E-Mail übernommen: ${proposal.subject}`,
-          detail: proposal.evidenceExcerpt,
-          sourceId: proposal.messageId,
-        });
-        if (typeof ext.tracking_number === 'string' && ext.tracking_number) {
-          target.metadata.trackingNumbers = Array.from(
-            new Set([...(target.metadata.trackingNumbers ?? []), ext.tracking_number])
-          );
-        }
-        if (typeof ext.proposed_status === 'string' && ext.proposed_status) {
-          const check = validateWorkflowTransition(target, ext.proposed_status);
-          if (check.allowed) {
-            target.workflowState = ext.proposed_status;
-          }
-        }
-        target.version += 1;
-        target.updatedAt = now;
-      }
-    } else if (proposal.proposedAction === 'create_case') {
-      const created = createCase(next, {
-        caseTypeId: proposal.caseTypeId,
-        title: proposal.subject,
-        description: proposal.evidenceExcerpt,
-        metadata: {
-          merchant: typeof ext.merchant === 'string' ? ext.merchant : undefined,
-          orderNumber: typeof ext.external_reference === 'string' ? ext.external_reference : undefined,
-        },
-        deadlines:
-          typeof ext.detected_deadline === 'string'
-            ? [
-                {
-                  title: 'Erkannte Frist aus E-Mail',
-                  dueAt: ext.detected_deadline,
-                  kind: 'general',
-                  completed: false,
-                  confirmedByHuman: false,
-                  sourceId: proposal.messageId,
-                },
-              ]
-            : [],
-        actor: 'Mensch',
-      });
-      if (created.ok) {
-        return { ok: true, state: created.state, data: created.data };
-      }
+  if (params.decision === 'rejected') {
+    appendAudit(working, {
+      actor,
+      action: 'ai_proposal.rejected',
+      targetType: 'case',
+      targetId: proposal.targetCaseNumber ?? proposal.id,
+      summary: `KI-Vorschlag abgelehnt: ${proposal.subject}`,
+      tier: 1,
+      outcome: 'allowed',
+    });
+    return { ok: true, state: working, data: proposal };
+  }
+
+  const ext = proposal.extractedJson;
+  const proposedStatus = typeof ext.proposed_status === 'string' && ext.proposed_status ? ext.proposed_status : null;
+  const trackingNumber = typeof ext.tracking_number === 'string' && ext.tracking_number ? ext.tracking_number : null;
+  const merchant = typeof ext.merchant === 'string' && ext.merchant ? ext.merchant : undefined;
+  const externalRef = typeof ext.external_reference === 'string' && ext.external_reference ? ext.external_reference : undefined;
+  const obligations = Array.isArray(ext.obligations)
+    ? ext.obligations.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+    : [];
+  const detectedDeadline = typeof ext.detected_deadline === 'string' ? ext.detected_deadline : undefined;
+  const extractionMethod = (
+    ext.extraction_method === 'local_llm_stage1' || ext.extraction_method === 'local_llm_stage2'
+      ? ext.extraction_method
+      : 'deterministic'
+  ) as SourceEvidence['extractionMethod'];
+
+  // Resolve target case: either explicitly matched OR deduplicated against a case created by a simultaneous confirmation email!
+  let targetCaseId = proposal.proposedAction === 'update_case' ? proposal.targetCaseId : undefined;
+  if (!targetCaseId && proposal.proposedAction === 'create_case' && externalRef) {
+    const concurrentExisting = working.cases.find((c) => {
+      if (c.caseTypeId !== proposal.caseTypeId) return false;
+      const sameRef =
+        c.metadata.orderNumber?.toLowerCase() === externalRef.toLowerCase() ||
+        c.metadata.invoiceNumber?.toLowerCase() === externalRef.toLowerCase();
+      if (!sameRef) return false;
+      const cMerchant = (c.metadata.merchant ?? c.metadata.invoiceIssuer ?? '').toLowerCase();
+      const pMerchant = (merchant ?? '').toLowerCase();
+      return Boolean(cMerchant && pMerchant && (cMerchant.includes(pMerchant) || pMerchant.includes(cMerchant)));
+    });
+    if (concurrentExisting) {
+      targetCaseId = concurrentExisting.id;
+      proposal.targetCaseId = concurrentExisting.id;
+      proposal.targetCaseNumber = concurrentExisting.caseNumber;
     }
   }
 
-  return { ok: true, state: next };
+  if (targetCaseId) {
+    const target = working.cases.find((c) => c.id === targetCaseId);
+    if (!target) {
+      return { ok: false, state, error: `Zielvorgang ${targetCaseId} nicht gefunden.` };
+    }
+
+    // Attach source evidence & email link event (idempotency-protected)
+    const linkIdemKey = `email-link:${proposal.messageId}:${target.id}`;
+    if (!target.events.some((e) => e.idempotencyKey === linkIdemKey)) {
+      target.sources.unshift({
+        id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        sourceId: proposal.id,
+        sourceType: 'email',
+        messageId: proposal.messageId,
+        receivedAt: proposal.receivedAt,
+        excerpt: proposal.evidenceExcerpt,
+        extractedField: 'proposed_status',
+        extractedValue: String(proposedStatus ?? proposal.classification),
+        extractionMethod,
+        modelName: extractionMethod === 'deterministic' ? undefined : proposal.modelUsed,
+        promptVersion: 'v2.0',
+        validated: true,
+      });
+      target.events.unshift({
+        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        caseId: target.id,
+        type: proposedStatus === 'refund_announced' ? 'refund.announced' : 'email.linked',
+        timestamp: now,
+        eventOccurredAt: proposal.receivedAt,
+        actor: actor === 'MCP' ? 'Hermes' : actor,
+        title: `E-Mail übernommen: ${proposal.subject}`,
+        detail: proposal.evidenceExcerpt,
+        sourceId: proposal.messageId,
+        idempotencyKey: linkIdemKey,
+      });
+    }
+
+    applyItemAndShipmentUpdates(target, proposedStatus, trackingNumber);
+
+    // Add extracted deadlines from multiple obligations without duplicates
+    const newDeadlines = buildDeadlinesFromObligations(obligations, detectedDeadline, proposal.messageId);
+    for (let i = 0; i < newDeadlines.length; i++) {
+      const nd = newDeadlines[i];
+      if (!target.deadlines.some((d) => d.sourceId === nd.sourceId && d.title === nd.title)) {
+        target.deadlines.push({
+          ...nd,
+          id: `dl-${target.id}-${Date.now()}-${i + 1}`,
+        });
+      }
+    }
+
+    target.updatedAt = now;
+
+    // Route workflow state transition STRICTLY through central advanceCaseWorkflow()!
+    if (proposedStatus && proposedStatus !== target.workflowState) {
+      const transitionRes = advanceCaseWorkflow(working, {
+        caseId: target.id,
+        targetState: proposedStatus,
+        actor,
+        eventOccurredAt: proposal.receivedAt,
+        idempotencyKey: `email-transition:${proposal.messageId}:${proposedStatus}`,
+        note: `Automatisch geprüft aus E-Mail „${proposal.subject}“ (${proposal.messageId}).`,
+      });
+      // Whether transition succeeded OR was blocked as a late regression (recording late_event_ignored!),
+      // adopt the returned state so late_event_ignored is persisted while workflowState stays protected!
+      working = transitionRes.state;
+    } else {
+      target.version += 1;
+      appendAudit(working, {
+        actor,
+        action: 'ai_proposal.accepted',
+        targetType: 'case',
+        targetId: target.caseNumber,
+        summary: `E-Mail „${proposal.subject}“ an ${target.caseNumber} verknüpft.`,
+        tier: 1,
+        outcome: 'allowed',
+      });
+    }
+
+    working = recomputeOverdueFlags(working);
+    return {
+      ok: true,
+      state: working,
+      data: working.cases.find((c) => c.id === targetCaseId),
+    };
+  }
+
+  if (proposal.proposedAction === 'create_case') {
+    const derivedDeadlines = buildDeadlinesFromObligations(obligations, detectedDeadline, proposal.messageId);
+    const created = createCase(working, {
+      caseTypeId: proposal.caseTypeId,
+      title: proposal.subject,
+      description: proposal.evidenceExcerpt,
+      metadata: {
+        merchant,
+        orderNumber: proposal.caseTypeId === 'order' || proposal.caseTypeId === 'return' ? externalRef : undefined,
+        invoiceNumber: proposal.caseTypeId === 'invoice' ? externalRef : undefined,
+        trackingNumbers: trackingNumber ? [trackingNumber] : undefined,
+      },
+      deadlines: derivedDeadlines,
+      nextStep:
+        obligations.length > 0
+          ? `${obligations.length} Pflicht(en) aus E-Mail bearbeiten: ${obligations[0]}`
+          : undefined,
+      actor,
+    });
+    if (!created.ok || !created.data) {
+      return { ok: false, state, error: created.error ?? 'Vorgang konnte nicht erstellt werden.' };
+    }
+
+    working = created.state;
+    const updatedProp = working.aiInbox.find((p) => p.id === proposal.id);
+    if (updatedProp) {
+      updatedProp.targetCaseId = created.data.id;
+      updatedProp.targetCaseNumber = created.data.caseNumber;
+    }
+
+    // If email already indicates a state beyond initial (e.g., confirmed / shipped), advance via central engine!
+    if (proposedStatus && proposedStatus !== created.data.workflowState) {
+      const adv = advanceCaseWorkflow(working, {
+        caseId: created.data.id,
+        targetState: proposedStatus,
+        actor,
+        eventOccurredAt: proposal.receivedAt,
+        idempotencyKey: `email-initial-transition:${proposal.messageId}:${proposedStatus}`,
+        note: `Initialstatus aus E-Mail „${proposal.subject}“ übernommen.`,
+      });
+      if (adv.ok) {
+        working = adv.state;
+      }
+    }
+
+    working = recomputeOverdueFlags(working);
+    return {
+      ok: true,
+      state: working,
+      data: working.cases.find((c) => c.id === created.data!.id),
+    };
+  }
+
+  // info_only accepted: acknowledged without creating unnecessary tasks
+  appendAudit(working, {
+    actor,
+    action: 'ai_proposal.acknowledged_info',
+    targetType: 'case',
+    targetId: proposal.id,
+    summary: `Reine Information zur Kenntnis genommen: ${proposal.subject}`,
+    tier: 1,
+    outcome: 'allowed',
+  });
+  return { ok: true, state: working, data: proposal };
 }
 
 export function addCaseComment(
@@ -957,28 +1290,45 @@ export interface McpToolSpec {
 export const MCP_TOOL_CATALOG: McpToolSpec[] = [
   // Read tools
   { name: 'case_search', mode: 'read', tier: 1, description: 'Durchsucht Vorgänge nach Stichwort, Nummer oder Händler.' },
+  { name: 'case_get', mode: 'read', tier: 1, description: 'Lädt vollständige Details, Ereignisse, Fristen und Quellen zu einem Vorgang.' },
   { name: 'case_list_waiting', mode: 'read', tier: 1, description: 'Listet alle Vorgänge im Status „Warte auf Dritte“.' },
   { name: 'case_list_overdue', mode: 'read', tier: 1, description: 'Listet überfällige Bestellungen, Fristen und Retouren.' },
   { name: 'dashboard_summary', mode: 'read', tier: 1, description: 'Liefert komprimierte Cockpit-Kennzahlen.' },
   { name: 'project_list', mode: 'read', tier: 1, description: 'Listet aktive Projekte inklusive Meilenstein-Status.' },
   { name: 'goal_list', mode: 'read', tier: 1, description: 'Liefert Zielperioden, Serien und Rückstände.' },
-  { name: 'integration_health', mode: 'read', tier: 1, description: 'Prüft Erreichbarkeit von Vikunja, Ollama, Paperless und n8n.' },
+  { name: 'integration_health', mode: 'read', tier: 1, description: 'Prüft Erreichbarkeit von Datenbank, Vikunja, Ollama, Paperless und n8n.' },
   // Write tools (routed through Case Engine + security tier validation!)
   { name: 'case_create', mode: 'write', tier: 1, description: 'Legt einen neuen Vorgang über die Case Engine an.' },
-  { name: 'case_propose_status', mode: 'write', tier: 1, description: 'Schlägt einen erlaubten Statusübergang vor.' },
+  { name: 'case_propose_status', mode: 'write', tier: 1, description: 'Führt einen erlaubten Statusübergang mit Regressionsschutz aus.' },
+  { name: 'case_add_event', mode: 'write', tier: 1, description: 'Protokolliert ein nachvollziehbares Ereignis oder eine Notiz an einem Vorgang.' },
+  { name: 'case_link_source', mode: 'write', tier: 1, description: 'Verknüpft eine Quellenreferenz (E-Mail, Webhook, ImmoDock) mit Quellenbeleg.' },
+  { name: 'case_link_document', mode: 'write', tier: 1, description: 'Verknüpft ein Paperless-ngx-Dokument mit einem Vorgang.' },
+  { name: 'case_set_deadline', mode: 'write', tier: 1, description: 'Setzt eine Frist an einem Vorgang und aktualisiert die Überfälligkeitsprüfung.' },
+  { name: 'case_schedule_followup', mode: 'write', tier: 1, description: 'Plant eine Wiedervorlage (nextFollowUpAt) mit Handlungsempfehlung.' },
+  { name: 'case_create_human_task', mode: 'write', tier: 1, description: 'Erstellt idempotent eine menschliche Aufgabe (Vikunja-Link + Outbox).' },
+  { name: 'case_propose_completion', mode: 'write', tier: 2, description: 'Prüft Abschlusskriterien und legt ggf. eine Stufe-2-Abschlussfreigabe an.' },
   { name: 'case_request_approval', mode: 'write', tier: 2, description: 'Erstellt eine parametergebundene Stufe-2-Freigabeanfrage.' },
+  { name: 'project_update_milestone', mode: 'write', tier: 1, description: 'Aktualisiert einen Projekt-Meilenstein inkl. optionalem Nachweislink.' },
+  { name: 'goal_record_progress', mode: 'write', tier: 1, description: 'Verbucht Fortschritt für eine Zielperiode.' },
   { name: 'finance_execute_payment', mode: 'write', tier: 3, description: 'Stufe-3-Test: Direktzahlung (für KI technisch gesperrt).' },
 ];
 
 export function executeMcpTool(
   state: HermesDatabaseState,
   toolName: string,
-  args: Record<string, unknown> = {}
+  args: Record<string, unknown> = {},
+  options: { actor?: 'Mensch' | 'Hermes' | 'MCP' } = {}
 ): EngineResult {
+  const actor = options.actor ?? 'MCP';
   const spec = MCP_TOOL_CATALOG.find((t) => t.name === toolName);
   if (!spec) {
     return { ok: false, state, error: `Unbekanntes MCP-Werkzeug: ${toolName}` };
   }
+
+  const findCase = (s: HermesDatabaseState, ref: unknown) => {
+    const key = String(ref ?? '').trim();
+    return s.cases.find((c) => c.id === key || c.caseNumber === key);
+  };
 
   switch (toolName) {
     case 'case_search': {
@@ -987,18 +1337,28 @@ export function executeMcpTool(
         (c) =>
           c.title.toLowerCase().includes(q) ||
           c.caseNumber.toLowerCase().includes(q) ||
-          (c.metadata.merchant ?? '').toLowerCase().includes(q)
+          (c.metadata.merchant ?? '').toLowerCase().includes(q) ||
+          (c.metadata.orderNumber ?? '').toLowerCase().includes(q)
       );
       return {
         ok: true,
         state,
         data: matches.map((c) => ({
+          id: c.id,
           caseNumber: c.caseNumber,
+          caseTypeId: c.caseTypeId,
           title: c.title,
-          workflowState: getWorkflowStateLabel(c.caseTypeId, c.workflowState),
+          workflowState: c.workflowState,
+          workflowStateLabel: getWorkflowStateLabel(c.caseTypeId, c.workflowState),
           processingStatus: c.processingStatus,
+          isOverdue: c.isOverdue,
         })),
       };
+    }
+    case 'case_get': {
+      const found = findCase(state, args.caseId ?? args.caseNumber);
+      if (!found) return { ok: false, state, error: `Vorgang ${String(args.caseId ?? '')} nicht gefunden.` };
+      return { ok: true, state, data: found };
     }
     case 'case_list_waiting':
       return {
@@ -1007,6 +1367,7 @@ export function executeMcpTool(
         data: state.cases
           .filter((c) => c.processingStatus === 'Warte auf Dritte')
           .map((c) => ({
+            id: c.id,
             caseNumber: c.caseNumber,
             title: c.title,
             waitingOnParty: c.waitingOnParty,
@@ -1021,6 +1382,7 @@ export function executeMcpTool(
         data: state.cases
           .filter((c) => c.isOverdue)
           .map((c) => ({
+            id: c.id,
             caseNumber: c.caseNumber,
             title: c.title,
             workflowState: getWorkflowStateLabel(c.caseTypeId, c.workflowState),
@@ -1064,18 +1426,228 @@ export function executeMcpTool(
         caseTypeId: (args.caseTypeId as CaseTypeId) || 'general',
         title: String(args.title || 'Neuer MCP-Vorgang'),
         description: String(args.description || 'Über MCP-Schnittstelle angelegt.'),
-        actor: 'MCP',
+        metadata: (args.metadata as CaseRecord['metadata']) || undefined,
+        relatedCaseIds: Array.isArray(args.relatedCaseIds) ? (args.relatedCaseIds as string[]) : undefined,
+        actor,
       });
     case 'case_propose_status':
       return advanceCaseWorkflow(state, {
         caseId: String(args.caseId ?? ''),
         targetState: String(args.targetState ?? ''),
-        actor: 'MCP',
+        actor,
+        expectedVersion: typeof args.expectedVersion === 'number' ? args.expectedVersion : undefined,
         note: String(args.note ?? 'Statusübergang via MCP'),
       });
+    case 'case_add_event': {
+      const auth = authorizeAction({ actor, actionType: 'case.add_event', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const next = cloneState(state);
+      const target = findCase(next, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const now = new Date().toISOString();
+      const idemKey = typeof args.idempotencyKey === 'string' ? args.idempotencyKey : undefined;
+      if (idemKey && target.events.some((e) => e.idempotencyKey === idemKey)) {
+        return { ok: true, state, data: target.events.find((e) => e.idempotencyKey === idemKey) };
+      }
+      const ev: CaseEvent = {
+        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        caseId: target.id,
+        type: 'comment.added',
+        timestamp: now,
+        eventOccurredAt: typeof args.eventOccurredAt === 'string' ? args.eventOccurredAt : now,
+        actor: actor === 'MCP' ? 'Hermes' : actor,
+        title: String(args.title || 'Ereignis via MCP'),
+        detail: String(args.detail || args.text || ''),
+        idempotencyKey: idemKey,
+      };
+      target.events.unshift(ev);
+      target.version += 1;
+      target.updatedAt = now;
+      appendAudit(next, {
+        actor,
+        action: 'case_add_event',
+        targetType: 'case',
+        targetId: target.caseNumber,
+        summary: `Ereignis „${ev.title}“ protokolliert.`,
+        tier: 1,
+        outcome: 'allowed',
+      });
+      return { ok: true, state: next, data: ev };
+    }
+    case 'case_link_source': {
+      const auth = authorizeAction({ actor, actionType: 'case.add_event', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const next = cloneState(state);
+      const target = findCase(next, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const now = new Date().toISOString();
+      const src: SourceEvidence = {
+        id: `src-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        sourceId: String(args.sourceId || `src-${Date.now()}`),
+        sourceType: (args.sourceType as SourceEvidence['sourceType']) || 'webhook',
+        messageId: typeof args.messageId === 'string' ? args.messageId : undefined,
+        receivedAt: typeof args.receivedAt === 'string' ? args.receivedAt : now,
+        excerpt: String(args.excerpt || ''),
+        extractedField: String(args.extractedField || 'reference'),
+        extractedValue: String(args.extractedValue || ''),
+        extractionMethod: 'deterministic',
+        validated: true,
+      };
+      target.sources.unshift(src);
+      target.version += 1;
+      target.updatedAt = now;
+      return { ok: true, state: next, data: src };
+    }
+    case 'case_link_document': {
+      const auth = authorizeAction({ actor, actionType: 'case.link_document', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const next = cloneState(state);
+      const target = findCase(next, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const now = new Date().toISOString();
+      const doc: PaperlessDocLink = {
+        id: `doc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        documentId: Number(args.documentId || 0),
+        title: String(args.title || 'Verknüpftes Dokument'),
+        correspondent: String(args.correspondent || 'Unbekannt'),
+        documentType: String(args.documentType || 'Dokument'),
+        archiveSerialNumber: typeof args.archiveSerialNumber === 'string' ? args.archiveSerialNumber : undefined,
+        createdDate: typeof args.createdDate === 'string' ? args.createdDate : now,
+        secureUrl: String(args.secureUrl || ''),
+      };
+      target.documentLinks.unshift(doc);
+      target.events.unshift({
+        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        caseId: target.id,
+        type: 'document.linked',
+        timestamp: now,
+        eventOccurredAt: now,
+        actor: actor === 'MCP' ? 'Hermes' : actor,
+        title: `Dokument verknüpft: ${doc.title}`,
+        detail: `Paperless-ID #${doc.documentId} (${doc.correspondent})`,
+      });
+      target.version += 1;
+      target.updatedAt = now;
+      return { ok: true, state: next, data: doc };
+    }
+    case 'case_set_deadline': {
+      const auth = authorizeAction({ actor, actionType: 'case.set_deadline', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const next = cloneState(state);
+      const target = findCase(next, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const dueAt = String(args.dueAt || '');
+      if (!dueAt || Number.isNaN(new Date(dueAt).getTime())) {
+        return { ok: false, state, error: 'Gültiges ISO-Datum (dueAt) erforderlich.' };
+      }
+      const dl: CaseDeadline = {
+        id: `dl-${target.id}-${Date.now()}`,
+        title: String(args.title || 'Frist'),
+        dueAt: new Date(dueAt).toISOString(),
+        kind: (args.kind as CaseDeadline['kind']) || 'general',
+        completed: false,
+        confirmedByHuman: actor === 'Mensch',
+        sourceId: typeof args.sourceId === 'string' ? args.sourceId : 'mcp',
+      };
+      target.deadlines.push(dl);
+      target.version += 1;
+      target.updatedAt = new Date().toISOString();
+      return { ok: true, state: recomputeOverdueFlags(next), data: dl };
+    }
+    case 'case_schedule_followup': {
+      const auth = authorizeAction({ actor, actionType: 'case.schedule_followup', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const next = cloneState(state);
+      const target = findCase(next, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const followUpAt = String(args.nextFollowUpAt || '');
+      if (!followUpAt || Number.isNaN(new Date(followUpAt).getTime())) {
+        return { ok: false, state, error: 'Gültiges ISO-Datum (nextFollowUpAt) erforderlich.' };
+      }
+      target.nextFollowUpAt = new Date(followUpAt).toISOString();
+      if (typeof args.suggestedDelayAction === 'string' && args.suggestedDelayAction.trim()) {
+        target.suggestedDelayAction = args.suggestedDelayAction.trim();
+      }
+      target.version += 1;
+      target.updatedAt = new Date().toISOString();
+      return { ok: true, state: next, data: { caseNumber: target.caseNumber, nextFollowUpAt: target.nextFollowUpAt } };
+    }
+    case 'case_create_human_task': {
+      const auth = authorizeAction({ actor, actionType: 'case.create', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      return syncVikunjaTask(state, {
+        caseId: String(args.caseId ?? ''),
+        title: String(args.title || 'Aufgabe aus Hermes MCP'),
+        actionRequired: String(args.actionRequired || 'Handlung erforderlich'),
+        dueAt: typeof args.dueAt === 'string' ? args.dueAt : undefined,
+        priority: (typeof args.priority === 'number' ? args.priority : 2) as 1 | 2 | 3 | 4,
+        idempotencyKey: String(args.idempotencyKey || `mcp-task-${String(args.caseId)}-${String(args.title)}`),
+      });
+    }
+    case 'case_propose_completion': {
+      const auth = authorizeAction({ actor, actionType: 'case.create', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      const target = findCase(state, args.caseId);
+      if (!target) return { ok: false, state, error: 'Vorgang nicht gefunden.' };
+      const check = validateWorkflowTransition(target, 'completed');
+      if (!check.allowed) {
+        return { ok: false, state, error: `Abschlussvorschlag abgelehnt: ${check.reason}` };
+      }
+      const next = cloneState(state);
+      const reqParams = { caseId: target.id, caseNumber: target.caseNumber, targetState: 'completed' };
+      const approval: ApprovalRequest = {
+        id: `apr-complete-${Date.now()}`,
+        caseId: target.id,
+        caseNumber: target.caseNumber,
+        actionType: 'case.complete_confirmed',
+        tier: 2,
+        title: `Abschluss prüfen: ${target.caseNumber} (${target.title})`,
+        description: String(args.reason || 'Alle Vorbedingungen erfüllt – menschliche Abschlussfreigabe angefordert.'),
+        parameters: reqParams,
+        parameterHash: computeParameterHash(reqParams),
+        requestedBy: 'Hermes',
+        assignedTo: 'Inhaber',
+        status: 'pending',
+        expiresAt: new Date(Date.now() + 72 * 3600_000).toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+      next.approvals.unshift(approval);
+      appendAudit(next, {
+        actor,
+        action: 'case_propose_completion',
+        targetType: 'approval',
+        targetId: approval.id,
+        summary: `Abschlussfreigabe für ${target.caseNumber} angefordert.`,
+        tier: 2,
+        outcome: 'allowed',
+      });
+      return { ok: true, state: next, data: approval };
+    }
+    case 'project_update_milestone': {
+      const auth = authorizeAction({ actor, actionType: 'case.create', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      return updateProjectMilestone(state, {
+        projectId: String(args.projectId ?? ''),
+        milestoneId: String(args.milestoneId ?? ''),
+        completed: Boolean(args.completed),
+        proofReference: typeof args.proofReference === 'string' ? args.proofReference : undefined,
+        // AI/MCP may NEVER self-verify human quality gates!
+        verifiedByHuman: actor === 'Mensch' ? Boolean(args.verifiedByHuman) : false,
+      });
+    }
+    case 'goal_record_progress': {
+      const auth = authorizeAction({ actor, actionType: 'case.create', settings: state.settings });
+      if (!auth.allowed) return { ok: false, state, error: auth.reason };
+      return recordGoalProgress(state, {
+        goalId: String(args.goalId ?? ''),
+        periodKey: String(args.periodKey ?? ''),
+        delta: Number(args.delta ?? 0),
+        note: typeof args.note === 'string' ? args.note : undefined,
+      });
+    }
     case 'case_request_approval': {
       const next = cloneState(state);
-      const auth = authorizeAction({ actor: 'MCP', actionType: 'case.create', settings: next.settings });
+      const auth = authorizeAction({ actor, actionType: 'case.create', settings: next.settings });
       if (!auth.allowed) return { ok: false, state: next, error: auth.reason };
 
       const reqParams = {
@@ -1099,7 +1671,7 @@ export function executeMcpTool(
       };
       next.approvals.unshift(approval);
       appendAudit(next, {
-        actor: 'MCP',
+        actor,
         action: 'case_request_approval',
         targetType: 'approval',
         targetId: approval.id,
@@ -1112,12 +1684,12 @@ export function executeMcpTool(
     case 'finance_execute_payment': {
       const next = cloneState(state);
       const auth = authorizeAction({
-        actor: 'MCP',
+        actor,
         actionType: 'finance.execute_payment',
         settings: next.settings,
       });
       appendAudit(next, {
-        actor: 'MCP',
+        actor,
         action: 'finance.execute_payment',
         targetType: 'security',
         targetId: 'tier-3-guard',

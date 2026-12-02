@@ -6,13 +6,25 @@ import type {
   HermesDatabaseState,
 } from './types';
 
+export interface LlmVerifiedExtraction {
+  modelName: string;
+  stage: 'local_llm_stage1' | 'local_llm_stage2';
+  rawJson: string;
+  latencyMs: number;
+}
+
 export interface IncomingEmailPayload {
   messageId: string;
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string[];
   sender: string;
   subject: string;
   body: string;
   receivedAt: string;
+  sourceChannel?: 'ui' | 'n8n' | 'imap' | 'api';
   rawLlmJsonOverride?: string;
+  llmExtraction?: LlmVerifiedExtraction;
 }
 
 export interface EmailMatchResult {
@@ -178,10 +190,36 @@ export function classifyEmailDeterministically(subject: string, body: string): {
 export function matchEmailToExistingCase(
   state: HermesDatabaseState,
   payload: IncomingEmailPayload,
-  refs: { orderNumber?: string; invoiceNumber?: string; trackingNumber?: string; ticketNumber?: string }
+  refs: { orderNumber?: string; invoiceNumber?: string; trackingNumber?: string; ticketNumber?: string },
+  preferredCaseTypeId?: CaseTypeId
 ): EmailMatchResult {
   const senderDomain = extractMerchantDomain(payload.sender);
   const combinedLower = `${payload.subject} ${payload.body}`.toLowerCase();
+
+  const matchesMerchant = (c: CaseRecord): boolean => {
+    const merchantLower = (c.metadata.merchant ?? '').toLowerCase();
+    if (
+      merchantLower &&
+      (merchantLower.includes(senderDomain) ||
+        senderDomain.includes(merchantLower.replace(/[^a-z0-9]/g, '')) ||
+        combinedLower.includes(merchantLower))
+    ) {
+      return true;
+    }
+    if (c.relatedCaseIds.length > 0) {
+      return c.relatedCaseIds.some((relId) => {
+        const rel = state.cases.find((x) => x.id === relId);
+        const relMerchant = (rel?.metadata.merchant ?? '').toLowerCase();
+        return Boolean(
+          relMerchant &&
+            (relMerchant.includes(senderDomain) ||
+              senderDomain.includes(relMerchant.replace(/[^a-z0-9]/g, '')) ||
+              combinedLower.includes(relMerchant))
+        );
+      });
+    }
+    return false;
+  };
 
   // 1. Exact tracking number match (globally unique per carrier shipment)
   if (refs.trackingNumber) {
@@ -195,21 +233,42 @@ export function matchEmailToExistingCase(
 
   // 2. Order number match STRICTLY scoped by merchant identity
   if (refs.orderNumber) {
+    // 2a. Prioritize open returns when email is return/refund related
+    if (preferredCaseTypeId === 'return') {
+      const openReturns = state.cases.filter(
+        (c) =>
+          c.caseTypeId === 'return' &&
+          c.processingStatus !== 'Abgeschlossen' &&
+          c.processingStatus !== 'Storniert' &&
+          c.processingStatus !== 'Archiviert' &&
+          (c.metadata.orderNumber?.toLowerCase() === refs.orderNumber!.toLowerCase() ||
+            c.relatedCaseIds.some((relId) => {
+              const parent = state.cases.find((p) => p.id === relId);
+              return parent?.metadata.orderNumber?.toLowerCase() === refs.orderNumber!.toLowerCase();
+            }))
+      );
+      if (openReturns.length > 0) {
+        const merchantMatchedReturns = openReturns.filter(matchesMerchant);
+        if (merchantMatchedReturns.length === 1) {
+          return {
+            status: 'matched',
+            matchedCase: merchantMatchedReturns[0],
+            matchedBy: `Händler + Bestellnummer (Retoure) ${refs.orderNumber}`,
+          };
+        }
+        if (merchantMatchedReturns.length > 1) {
+          return { status: 'ambiguous', candidateCases: merchantMatchedReturns };
+        }
+      }
+    }
+
     const sameOrderNum = state.cases.filter(
       (c) =>
         c.caseTypeId === 'order' &&
         c.metadata.orderNumber?.toLowerCase() === refs.orderNumber!.toLowerCase()
     );
     if (sameOrderNum.length > 0) {
-      const merchantMatched = sameOrderNum.filter((c) => {
-        const merchantLower = (c.metadata.merchant ?? '').toLowerCase();
-        if (!merchantLower) return false;
-        return (
-          merchantLower.includes(senderDomain) ||
-          senderDomain.includes(merchantLower.replace(/[^a-z0-9]/g, '')) ||
-          combinedLower.includes(merchantLower)
-        );
-      });
+      const merchantMatched = sameOrderNum.filter(matchesMerchant);
       if (merchantMatched.length === 1) {
         return {
           status: 'matched',
@@ -323,11 +382,17 @@ export function runEmailPipeline(
     };
   }
 
-  // Step 3: Validate optional structured LLM JSON output (tests invalid JSON & ungrounded hallucination)
-  if (payload.rawLlmJsonOverride !== undefined) {
+  // Step 3: Validate structured LLM JSON output (from real Ollama call or explicit test override)
+  const rawJsonToValidate = payload.rawLlmJsonOverride ?? payload.llmExtraction?.rawJson;
+  let validatedLlmData: Record<string, unknown> | undefined;
+
+  if (rawJsonToValidate !== undefined) {
     let parsed: Record<string, unknown>;
     try {
-      parsed = JSON.parse(payload.rawLlmJsonOverride) as Record<string, unknown>;
+      parsed = JSON.parse(rawJsonToValidate) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('JSON object expected');
+      }
     } catch {
       const proposal: AiInboxProposal = {
         id: `prop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -337,7 +402,7 @@ export function runEmailPipeline(
         subject: payload.subject,
         classification: 'Extraktionsfehler (Ungültiges JSON)',
         routingStage: 'Stufe 3 (Menschliche Prüfung)',
-        modelUsed: state.settings.preferredStage1Model,
+        modelUsed: payload.llmExtraction?.modelName ?? 'Validierter JSON-Prüfer',
         proposedAction: 'manual_review',
         caseTypeId: 'general',
         extractedJson: { raw_error: 'JSON.parse fehlgeschlagen' },
@@ -368,7 +433,7 @@ export function runEmailPipeline(
         subject: payload.subject,
         classification: 'Unbelegte Extraktion (Halluzinationsschutz)',
         routingStage: 'Stufe 3 (Menschliche Prüfung)',
-        modelUsed: state.settings.preferredStage1Model,
+        modelUsed: payload.llmExtraction?.modelName ?? 'Validierter JSON-Prüfer',
         proposedAction: 'manual_review',
         caseTypeId: (parsed.case_type as CaseTypeId) || 'order',
         extractedJson: parsed,
@@ -386,14 +451,38 @@ export function runEmailPipeline(
         shouldCreateTasks: false,
       };
     }
+    validatedLlmData = parsed;
   }
 
   // Step 4: Deterministic classification, reference extraction & obligations
   const classified = classifyEmailDeterministically(payload.subject, cleanBody);
   const refs = extractReferenceNumbers(fullText);
-  const detectedDeadline = extractGermanDeadlineIso(fullText);
+  if (validatedLlmData) {
+    if (!refs.orderNumber && typeof validatedLlmData.external_reference === 'string') {
+      refs.orderNumber = validatedLlmData.external_reference;
+    }
+    if (!refs.trackingNumber && typeof validatedLlmData.tracking_number === 'string') {
+      refs.trackingNumber = validatedLlmData.tracking_number;
+    }
+  }
+
+  const detectedDeadline =
+    extractGermanDeadlineIso(fullText) ??
+    (typeof validatedLlmData?.detected_deadline === 'string' ? validatedLlmData.detected_deadline : undefined);
   const obligations = classified.isInfoOnly ? [] : extractObligationsFromText(cleanBody);
-  const match = matchEmailToExistingCase(state, payload, refs);
+  const match = matchEmailToExistingCase(state, payload, refs, classified.caseTypeId);
+
+  // HONEST MODEL ATTRIBUTION (P1 #5):
+  // Record an LLM model name ONLY when a real LLM call actually executed!
+  const usedRealLlm = Boolean(payload.llmExtraction);
+  const actualRoutingStage: AiInboxProposal['routingStage'] = usedRealLlm
+    ? payload.llmExtraction!.stage === 'local_llm_stage2'
+      ? 'Stufe 2 (Lokales Modell)'
+      : 'Stufe 1 (Lokales Kleines Modell)'
+    : 'Stufe 0 (Regeln)';
+  const actualModelUsed = usedRealLlm
+    ? payload.llmExtraction!.modelName
+    : 'Deterministischer Regel-Parser (ohne LLM)';
 
   // Ambiguous matching must NEVER auto-merge
   if (match.status === 'ambiguous') {
@@ -405,14 +494,15 @@ export function runEmailPipeline(
       subject: payload.subject,
       classification: classified.classification,
       routingStage: 'Stufe 3 (Menschliche Prüfung)',
-      modelUsed: state.settings.preferredStage2Model,
+      modelUsed: actualModelUsed,
       proposedAction: 'manual_review',
       caseTypeId: classified.caseTypeId,
       extractedJson: {
-        schema_version: '1.0',
+        schema_version: '2.0',
         case_type: classified.caseTypeId,
         candidate_cases: match.candidateCases?.map((c) => c.caseNumber) ?? [],
         detected_deadline: detectedDeadline ?? null,
+        extraction_method: usedRealLlm ? payload.llmExtraction!.stage : 'deterministic',
       },
       evidenceExcerpt: cleanBody.slice(0, 180),
       validationStatus: 'ambiguous_match',
@@ -436,7 +526,27 @@ export function runEmailPipeline(
       ? 'info_only'
       : 'create_case';
 
-  const merchantHint = extractMerchantDomain(payload.sender);
+  const merchantHint =
+    (typeof validatedLlmData?.merchant === 'string' && validatedLlmData.merchant.trim()) ||
+    extractMerchantDomain(payload.sender);
+
+  const proposedStatus =
+    (typeof validatedLlmData?.proposed_status === 'string' && validatedLlmData.proposed_status.trim()) ||
+    classified.proposedWorkflowState ||
+    null;
+
+  // Low-risk grounded update eligible for opt-in auto-apply (never closes cases, never bypasses approval)
+  const isLowRiskAutoApplyCandidate =
+    proposedAction === 'update_case' &&
+    Boolean(match.matchedCase) &&
+    Boolean(match.matchedBy) &&
+    (proposedStatus === 'confirmed' ||
+      proposedStatus === 'shipped' ||
+      proposedStatus === 'partially_shipped' ||
+      proposedStatus === 'delivered' ||
+      proposedStatus === 'partially_delivered' ||
+      proposedStatus === 'refund_announced');
+
   const proposal: AiInboxProposal = {
     id: `prop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     receivedAt: payload.receivedAt,
@@ -444,23 +554,30 @@ export function runEmailPipeline(
     sender: payload.sender,
     subject: payload.subject,
     classification: classified.classification,
-    routingStage: classified.isInfoOnly ? 'Stufe 0 (Regeln)' : 'Stufe 1 (Lokales Kleines Modell)',
-    modelUsed: classified.isInfoOnly ? 'Deterministischer Vorfilter' : state.settings.preferredStage1Model,
+    routingStage: actualRoutingStage,
+    modelUsed: actualModelUsed,
     proposedAction,
     targetCaseId: match.matchedCase?.id,
     targetCaseNumber: match.matchedCase?.caseNumber,
     caseTypeId: match.matchedCase?.caseTypeId ?? classified.caseTypeId,
     extractedJson: {
-      schema_version: '1.0',
+      schema_version: '2.0',
       case_type: match.matchedCase?.caseTypeId ?? classified.caseTypeId,
       merchant: merchantHint,
       external_reference: refs.orderNumber ?? refs.invoiceNumber ?? refs.ticketNumber ?? null,
+      invoice_number: refs.invoiceNumber ?? null,
       tracking_number: refs.trackingNumber ?? null,
-      proposed_status: classified.proposedWorkflowState ?? null,
+      proposed_status: proposedStatus,
       detected_deadline: detectedDeadline ?? null,
       obligations,
       human_action_required: obligations.length > 0 && !classified.isInfoOnly,
       matched_by: match.matchedBy ?? null,
+      extraction_method: usedRealLlm ? payload.llmExtraction!.stage : 'deterministic',
+      llm_latency_ms: payload.llmExtraction?.latencyMs ?? null,
+      thread_id: payload.threadId ?? null,
+      in_reply_to: payload.inReplyTo ?? null,
+      source_channel: payload.sourceChannel ?? 'api',
+      low_risk_auto_apply_eligible: isLowRiskAutoApplyCandidate,
     },
     evidenceExcerpt: cleanBody.slice(0, 220),
     validationStatus: 'valid',
@@ -468,7 +585,7 @@ export function runEmailPipeline(
       ? 'Reine Information erkannt – es werden keine unnötigen Aufgaben erzeugt.'
       : match.status === 'matched'
       ? `Eindeutig zugeordnet zu ${match.matchedCase!.caseNumber} über ${match.matchedBy}.`
-      : 'Validiertes JSON-Schema mit vollständigem Quellenbeleg.',
+      : 'Validiertes Schema mit vollständigem Quellenbeleg.',
     status: 'pending',
     isShadowMode: state.settings.shadowModeEnabled,
   };

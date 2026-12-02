@@ -30,6 +30,21 @@ export type AiOperatingMode = 'LOCAL_ONLY' | 'HYBRID' | 'CLOUD';
 
 export type PermissionTier = 1 | 2 | 3;
 
+export type AuthRole =
+  | 'admin'
+  | 'user'
+  | 'hermes_agent'
+  | 'n8n_service'
+  | 'readonly_integration';
+
+export interface AuthIdentity {
+  subject: string;
+  username: string;
+  displayName: string;
+  role: AuthRole;
+  authMethod: 'session' | 'service_token' | 'env_token';
+}
+
 export interface WorkflowStateDef {
   id: string;
   label: string;
@@ -124,6 +139,7 @@ export interface VikunjaTaskLink {
   id: string;
   caseId: string;
   externalTaskId: string;
+  externalProjectId?: number;
   projectTitle: string;
   title: string;
   actionRequired: string;
@@ -254,6 +270,8 @@ export interface AiInboxProposal {
   validationMessage: string;
   status: 'pending' | 'accepted' | 'rejected' | 'quarantined';
   isShadowMode: boolean;
+  decidedAt?: string;
+  decidedBy?: string;
 }
 
 export interface ProjectMilestone {
@@ -328,9 +346,16 @@ export interface ProcessingJob {
   id: string;
   kind: 'email_classify' | 'vikunja_sync' | 'paperless_link' | 'daily_briefing' | 'ollama_extract';
   status: 'queued' | 'running' | 'completed' | 'failed' | 'dead_letter';
+  idempotencyKey?: string;
   attempts: number;
   maxAttempts: number;
   payloadSummary: string;
+  payloadJson?: Record<string, unknown>;
+  sourceRef?: string;
+  nextRunAt?: string;
+  leaseOwner?: string;
+  leaseExpiresAt?: string;
+  resultProof?: Record<string, unknown>;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
@@ -340,6 +365,8 @@ export interface AuditLogEntry {
   id: string;
   timestamp: string;
   actor: 'Mensch' | 'Hermes' | 'System' | 'MCP';
+  actorRole?: AuthRole | 'system';
+  actorSubject?: string;
   action: string;
   targetType: 'case' | 'project' | 'goal' | 'approval' | 'security' | 'integration' | 'mcp';
   targetId: string;
@@ -364,10 +391,16 @@ export interface SystemSettings {
   aiOperatingMode: AiOperatingMode;
   aiWritesEnabled: boolean; // Global Kill-Switch
   shadowModeEnabled: boolean;
+  autoApplyLowRiskUpdates: boolean;
   ollamaOnline: boolean;
   vikunjaOnline: boolean;
+  ollamaBaseUrl: string;
   preferredStage1Model: string;
   preferredStage2Model: string;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  vikunjaBaseUrl: string;
+  vikunjaDefaultProjectId: number;
   eveningBriefingTime: string; // "19:00"
   timezone: string; // "Europe/Berlin"
   quietHoursStart: string;
@@ -375,8 +408,23 @@ export interface SystemSettings {
   hiddenNavModules: string[];
 }
 
+export interface EnvSecretStatus {
+  databaseDriver: 'postgresql' | 'pglite_dev';
+  databaseLabel: string;
+  isProductionDatabase: boolean;
+  ollamaTokenConfigured: boolean;
+  cloudApiKeyConfigured: boolean;
+  vikunjaTokenConfigured: boolean;
+  vikunjaWebhookSecretConfigured: boolean;
+  paperlessTokenConfigured: boolean;
+  n8nTokenConfigured: boolean;
+  hermesAgentTokenConfigured: boolean;
+  readonlyTokenConfigured: boolean;
+}
+
 export interface HermesDatabaseState {
   schemaVersion: string;
+  dataMode?: 'production' | 'demo';
   nextCaseSequence: number;
   settings: SystemSettings;
   cases: CaseRecord[];

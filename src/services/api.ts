@@ -1,5 +1,8 @@
 import type {
+  AuthIdentity,
+  AuthRole,
   CaseTypeId,
+  EnvSecretStatus,
   HermesDatabaseState,
   ProjectRecord,
   SystemSettings,
@@ -18,19 +21,108 @@ export interface AppBootstrapResponse {
   };
 }
 
+export interface AuthStatusResponse {
+  needsInitialAdminSetup: boolean;
+  envAdminConfigured: boolean;
+  hasUsers: boolean;
+  environment: string;
+  databaseLabel: string;
+  isProductionDatabase: boolean;
+}
+
+// Keep auth token strictly in memory — NEVER persist in localStorage or sessionStorage!
+let inMemoryAuthToken: string | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+
+export function getAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorizedHandler = handler;
+}
+
+function buildHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  if (!headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (inMemoryAuthToken) {
+    headers.set('Authorization', `Bearer ${inMemoryAuthToken}`);
+  }
+  return headers;
+}
+
 async function apiFetch<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers: buildHeaders(options?.headers),
   });
-  const data = await res.json();
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  try {
+    data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    data = { error: text || `API-Fehler (${res.status})` };
+  }
+  if (res.status === 401 && inMemoryAuthToken) {
+    inMemoryAuthToken = null;
+    onUnauthorizedHandler?.();
+  }
   if (!res.ok) {
-    throw new Error(data.error || `API-Fehler (${res.status})`);
+    throw new Error(String(data.error || `API-Fehler (${res.status})`));
   }
   return data as T;
 }
 
 export const hermesApi = {
+  // Authentication & RBAC
+  getAuthStatus: () => apiFetch<AuthStatusResponse>('/api/auth/status'),
+
+  setupInitialAdmin: (payload: { username: string; displayName?: string; password: string }) =>
+    apiFetch<{ user: { id: string; username: string; displayName: string; role: AuthRole }; token: string; expiresAt: string }>(
+      '/api/auth/setup',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
+
+  login: (payload: { username: string; password: string }) =>
+    apiFetch<{ identity: AuthIdentity; token: string; expiresAt: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  logout: () => apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
+
+  getMe: () => apiFetch<{ identity: AuthIdentity }>('/api/auth/me'),
+
+  listUsersAndTokens: () =>
+    apiFetch<{
+      users: Array<{ id: string; username: string; displayName: string; role: AuthRole; active: boolean }>;
+      tokens: Array<{ id: string; name: string; role: AuthRole; tokenPrefix: string; active: boolean; lastUsedAt?: string }>;
+    }>('/api/auth/users'),
+
+  createUser: (payload: { username: string; displayName: string; role: AuthRole; password: string }) =>
+    apiFetch<{ user: { id: string; username: string; displayName: string; role: AuthRole } }>('/api/auth/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createServiceToken: (payload: { name: string; role: AuthRole }) =>
+    apiFetch<{ id: string; name: string; role: AuthRole; token: string; tokenPrefix: string }>('/api/auth/tokens', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  revokeServiceToken: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/auth/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  fetchEnvStatus: () => apiFetch<EnvSecretStatus>('/api/env-status'),
+
+  // Core State & Case Engine
   fetchState: () => apiFetch<AppBootstrapResponse>('/api/state'),
 
   createCase: (payload: {
@@ -41,6 +133,7 @@ export const hermesApi = {
     nextStep?: string;
     waitingOnParty?: string;
     metadata?: Record<string, unknown>;
+    relatedCaseIds?: string[];
     deadlines?: Array<{
       title: string;
       dueAt: string;
@@ -77,6 +170,7 @@ export const hermesApi = {
       title?: string;
       actionRequired?: string;
       dueAt?: string;
+      projectId?: number;
       idempotencyKey?: string;
       toggleCompletedExternalId?: string;
     }
@@ -136,10 +230,10 @@ export const hermesApi = {
       body: JSON.stringify(payload),
     }),
 
-  completeProject: (projectId: string, actor: 'Mensch' | 'Hermes' = 'Mensch') =>
+  completeProject: (projectId: string) =>
     apiFetch<{ state: HermesDatabaseState }>(`/api/projects/${projectId}/complete`, {
       method: 'POST',
-      body: JSON.stringify({ actor }),
+      body: JSON.stringify({}),
     }),
 
   recordGoalProgress: (goalId: string, periodKey: string, delta: number, note?: string) =>
@@ -154,13 +248,36 @@ export const hermesApi = {
       body: JSON.stringify(patch),
     }),
 
+  testOllama: (baseUrl?: string) =>
+    apiFetch<{ reachable: boolean; baseUrl: string; models: string[]; latencyMs: number; error?: string }>(
+      '/api/integrations/ollama/test',
+      { method: 'POST', body: JSON.stringify({ baseUrl }) }
+    ),
+
+  testVikunja: (baseUrl?: string) =>
+    apiFetch<{
+      configured: boolean;
+      reachable: boolean;
+      baseUrl: string;
+      version?: string;
+      latencyMs: number;
+      error?: string;
+      projects?: Array<{ id: number; title: string }>;
+    }>('/api/integrations/vikunja/test', { method: 'POST', body: JSON.stringify({ baseUrl }) }),
+
+  runMonitorSweep: () =>
+    apiFetch<{
+      report: { executedAt: string; changedCaseCount: number; findings: Array<{ category: string; message: string; severity: string }> };
+      state: HermesDatabaseState;
+    }>('/api/monitor/sweep', { method: 'POST' }),
+
   retryJob: (jobId: string) =>
-    apiFetch<{ state: HermesDatabaseState }>(`/api/jobs/${jobId}/retry`, { method: 'POST' }),
+    apiFetch<{ state: HermesDatabaseState; execution?: unknown }>(`/api/jobs/${jobId}/retry`, { method: 'POST' }),
 
   callMcpTool: async (toolName: string, args: Record<string, unknown> = {}) => {
     const res = await fetch('/api/mcp/call', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildHeaders(),
       body: JSON.stringify({ toolName, args }),
     });
     return (await res.json()) as {
@@ -173,7 +290,13 @@ export const hermesApi = {
   },
 
   downloadBackup: async () => {
-    const res = await fetch('/api/backup');
+    const res = await fetch('/api/backup', {
+      headers: buildHeaders(),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: 'Backup fehlgeschlagen.' }));
+      throw new Error(String((err as { error?: string }).error || 'Backup fehlgeschlagen.'));
+    }
     return res.text();
   },
 

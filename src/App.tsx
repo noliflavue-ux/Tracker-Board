@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Moon, Plus, Search, Sun, X } from 'lucide-react';
+import { LogOut, Moon, Plus, Search, Sun, X } from 'lucide-react';
 import { AiInboxView, ApprovalsView } from './components/AiInboxAndApprovalsView';
+import { AuthGate } from './components/AuthGate';
 import { CaseDetailDrawer } from './components/CaseDetailDrawer';
 import { CasesView } from './components/CasesView';
 import { CockpitDashboard } from './components/CockpitDashboard';
@@ -16,10 +17,17 @@ import { Sidebar } from './components/Sidebar';
 import { DeadlinesView, WaitingView } from './components/WaitingAndDeadlinesView';
 import { NAV_ITEMS, type NavModuleId } from './components/navConfig';
 import type { EveningBriefingSection, McpToolSpec } from './engine/caseEngine';
-import type { CaseRecord, CaseTypeId, HermesDatabaseState } from './engine/types';
-import { hermesApi } from './services/api';
+import type { AuthIdentity, CaseRecord, CaseTypeId, HermesDatabaseState } from './engine/types';
+import {
+  hermesApi,
+  setAuthToken,
+  setUnauthorizedHandler,
+  type AuthStatusResponse,
+} from './services/api';
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authIdentity, setAuthIdentity] = useState<AuthIdentity | null>(null);
   const [state, setState] = useState<HermesDatabaseState | null>(null);
   const [mcpTools, setMcpTools] = useState<McpToolSpec[]>([]);
   const [briefing, setBriefing] = useState<{
@@ -52,6 +60,18 @@ export default function App() {
     }
   }, [isDark]);
 
+  const loadAuthStatus = useCallback(async () => {
+    try {
+      setLoadError(null);
+      const status = await hermesApi.getAuthStatus();
+      setAuthStatus(status);
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Verbindung zur Case Engine fehlgeschlagen.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
   const loadBootstrap = useCallback(async () => {
     try {
       setLoadError(null);
@@ -67,8 +87,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadBootstrap();
-  }, [loadBootstrap]);
+    setUnauthorizedHandler(() => {
+      setAuthIdentity(null);
+      setState(null);
+      void loadAuthStatus();
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [loadAuthStatus]);
+
+  useEffect(() => {
+    void loadAuthStatus();
+  }, [loadAuthStatus]);
+
+  useEffect(() => {
+    if (authIdentity) {
+      setLoading(true);
+      void loadBootstrap();
+    }
+  }, [authIdentity, loadBootstrap]);
+
+  const handleLogout = async () => {
+    try {
+      await hermesApi.logout();
+    } catch {
+      // ignore network error on logout
+    }
+    setAuthToken(null);
+    setAuthIdentity(null);
+    setState(null);
+    await loadAuthStatus();
+  };
 
   const refreshState = async (nextState?: HermesDatabaseState) => {
     if (nextState) {
@@ -96,21 +144,20 @@ export default function App() {
     );
   }
 
-  if (loadError || !state) {
+  if (loadError) {
     return (
       <div className="min-h-screen bg-[#F2F2F7] dark:bg-[#000000] flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-white dark:bg-[#1C1C1E] border border-black/[0.06] dark:border-white/[0.09] rounded-2xl p-6 space-y-3 shadow-xs">
           <h1 className="text-[17px] font-display font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
             Case Engine nicht erreichbar
           </h1>
-          <p className="text-[13px] text-[#6E6E73] dark:text-[#98989D]">
-            {loadError ?? 'Unbekannter Verbindungsfehler.'}
-          </p>
+          <p className="text-[13px] text-[#6E6E73] dark:text-[#98989D]">{loadError}</p>
           <button
             type="button"
             onClick={() => {
               setLoading(true);
-              loadBootstrap();
+              if (authIdentity) void loadBootstrap();
+              else void loadAuthStatus();
             }}
             className="min-h-[44px] px-5 py-2.5 text-[14px] font-medium rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] text-white hover:opacity-90 active:scale-[0.98] transition-all"
           >
@@ -119,6 +166,21 @@ export default function App() {
         </div>
       </div>
     );
+  }
+
+  if (!authIdentity && authStatus) {
+    return (
+      <AuthGate
+        authStatus={authStatus}
+        onAuthenticated={(identity) => {
+          setAuthIdentity(identity);
+        }}
+      />
+    );
+  }
+
+  if (!state) {
+    return null;
   }
 
   const isCaseListView =
@@ -180,11 +242,11 @@ export default function App() {
                 value={searchQuery}
                 onChange={(e) => handleSearchChange(e.target.value)}
                 placeholder="Suchen…"
-                className="w-52 lg:w-64 pl-8 pr-3 py-1.5 text-[13px] rounded-[10px] border border-transparent bg-black/[0.06] dark:bg-white/[0.1] text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-[#8E8E93] focus:outline-none focus:bg-white dark:focus:bg-[#1C1C1E] focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50 transition-all"
+                className="w-48 lg:w-60 pl-8 pr-3 py-1.5 text-[13px] rounded-[10px] border border-transparent bg-black/[0.06] dark:bg-white/[0.1] text-[#1D1D1F] dark:text-[#F5F5F7] placeholder:text-[#8E8E93] focus:outline-none focus:bg-white dark:focus:bg-[#1C1C1E] focus:ring-2 focus:ring-[#007AFF]/40 dark:focus:ring-[#0A84FF]/50 transition-all"
               />
             </div>
 
-            {/* Mobile Search Toggle (44x44px touch target) */}
+            {/* Mobile Search Toggle */}
             <button
               type="button"
               onClick={() => setMobileSearchOpen((v) => !v)}
@@ -209,6 +271,17 @@ export default function App() {
               {isDark ? <Sun className="w-[18px] h-[18px] lg:w-4 lg:h-4" /> : <Moon className="w-[18px] h-[18px] lg:w-4 lg:h-4" />}
             </button>
 
+            {/* Logout */}
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title={`Abmelden (${authIdentity?.displayName ?? ''} · ${authIdentity?.role ?? ''})`}
+              aria-label="Abmelden"
+              className="w-10 h-10 lg:w-9 lg:h-9 rounded-full lg:rounded-[10px] lg:border lg:border-black/[0.08] lg:dark:border-white/[0.1] lg:bg-white/80 lg:dark:bg-[#1C1C1E] flex items-center justify-center text-[#3A3A3C] dark:text-[#AEAEB2] hover:bg-black/[0.05] dark:hover:bg-white/[0.08] transition-colors active:scale-95"
+            >
+              <LogOut className="w-[17px] h-[17px] lg:w-4 lg:h-4" />
+            </button>
+
             {/* Primary Apple Blue Action */}
             <button
               type="button"
@@ -225,9 +298,8 @@ export default function App() {
           </div>
         </header>
 
-        {/* Main Viewport — Extra bottom space on mobile to clear the fixed iOS Tab Bar */}
+        {/* Main Viewport */}
         <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-8 pt-4 sm:pt-7 pb-24 lg:pb-10">
-          {/* Mobile Expandable iOS Search Bar (in normal flow so sticky chrome stays <= 15%) */}
           {mobileSearchOpen && (
             <div className="md:hidden mb-4 flex items-center gap-2">
               <div className="relative flex-1">
@@ -347,7 +419,7 @@ export default function App() {
                 await refreshState(res.state);
               }}
               onCompleteProject={async (projectId) => {
-                const res = await hermesApi.completeProject(projectId, 'Mensch');
+                const res = await hermesApi.completeProject(projectId);
                 await refreshState(res.state);
               }}
             />
@@ -383,12 +455,19 @@ export default function App() {
                 const res = await hermesApi.retryJob(jobId);
                 await refreshState(res.state);
               }}
+              onRunMonitorSweep={async () => {
+                const res = await hermesApi.runMonitorSweep();
+                await refreshState(res.state);
+                return res.report;
+              }}
             />
           )}
 
           {activeNav === 'settings' && (
             <SettingsView
               settings={state.settings}
+              dataMode={state.dataMode ?? 'production'}
+              authIdentity={authIdentity}
               onUpdateSettings={async (patch) => {
                 const res = await hermesApi.updateSettings(patch);
                 await refreshState(res.state);

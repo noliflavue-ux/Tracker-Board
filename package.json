@@ -1,28 +1,41 @@
 {
-  "name": "react-example",
+  "name": "hermes-cockpit",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "NODE_ENV=production tsx server.ts",
+    "worker": "tsx worker.ts",
+    "mcp:stdio": "tsx src/mcp/stdio.ts",
+    "db:migrate": "tsx src/db/migrate.ts",
+    "db:import-json": "tsx src/db/migrate.ts --import-json=data/hermes-state.json",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/engine/caseEngine.test.ts"
+    "test": "tsx --test src/engine/caseEngine.test.ts",
+    "test:integration": "tsx --test src/tests/v02.integration.test.ts",
+    "test:all": "tsx --test src/engine/caseEngine.test.ts src/tests/v02.integration.test.ts"
   },
   "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
     "@google/genai": "^2.4.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",
+    "dotenv": "^17.2.3",
+    "drizzle-kit": "^0.31.11",
+    "drizzle-orm": "^0.45.4",
+    "express": "^4.21.2",
     "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0",
-    "express": "^4.21.2",
-    "dotenv": "^17.2.3",
-    "motion": "^12.23.24"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

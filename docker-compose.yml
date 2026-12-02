@@ -1,0 +1,110 @@
+# ============================================================================
+# Hermes Cockpit V0.2 – Produktiv-Stack für selbstgehosteten Linux-Docker-Tower
+# ============================================================================
+# Beinhaltet:
+#   - postgres (PostgreSQL 16 mit persistentem Volume & Healthcheck)
+#   - hermes-cockpit (Web-UI, REST-API, Standard-MCP /mcp)
+#   - hermes-worker (Autonomer Hintergrund-Worker für Job-Queue & Fristenüberwachung)
+#
+# Vorhandene Tower-Dienste (Vikunja, n8n, Paperless-ngx, Ollama auf Mac mini)
+# werden über .env angebunden und NICHT doppelt gestartet.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hermes-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-hermes_cockpit}
+      POSTGRES_USER: ${POSTGRES_USER:-hermes}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Bitte POSTGRES_PASSWORD in .env setzen}
+    volumes:
+      - hermes_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-hermes} -d ${POSTGRES_DB:-hermes_cockpit}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - hermes_internal
+
+  hermes-cockpit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hermes-cockpit
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      HERMES_DATA_MODE: ${HERMES_DATA_MODE:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hermes_cockpit}
+      EMBEDDED_WORKER: "false"
+      HERMES_ADMIN_USERNAME: ${HERMES_ADMIN_USERNAME:-admin}
+      HERMES_ADMIN_PASSWORD: ${HERMES_ADMIN_PASSWORD:-}
+      HERMES_SESSION_TTL_HOURS: ${HERMES_SESSION_TTL_HOURS:-24}
+      HERMES_ADMIN_TOKEN: ${HERMES_ADMIN_TOKEN:-}
+      HERMES_AGENT_TOKEN: ${HERMES_AGENT_TOKEN:-}
+      N8N_SERVICE_TOKEN: ${N8N_SERVICE_TOKEN:-}
+      READONLY_INTEGRATION_TOKEN: ${READONLY_INTEGRATION_TOKEN:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_API_TOKEN: ${OLLAMA_API_TOKEN:-}
+      VIKUNJA_BASE_URL: ${VIKUNJA_BASE_URL:-}
+      VIKUNJA_API_TOKEN: ${VIKUNJA_API_TOKEN:-}
+      VIKUNJA_WEBHOOK_SECRET: ${VIKUNJA_WEBHOOK_SECRET:-}
+      PAPERLESS_BASE_URL: ${PAPERLESS_BASE_URL:-}
+      PAPERLESS_API_TOKEN: ${PAPERLESS_API_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    networks:
+      - hermes_internal
+
+  hermes-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hermes-worker
+    restart: unless-stopped
+    command: ["npx", "tsx", "worker.ts"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      hermes-cockpit:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      HERMES_DATA_MODE: ${HERMES_DATA_MODE:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hermes_cockpit}
+      WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-5000}
+      MONITOR_INTERVAL_MS: ${MONITOR_INTERVAL_MS:-60000}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_API_TOKEN: ${OLLAMA_API_TOKEN:-}
+      VIKUNJA_BASE_URL: ${VIKUNJA_BASE_URL:-}
+      VIKUNJA_API_TOKEN: ${VIKUNJA_API_TOKEN:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f worker.ts || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - hermes_internal
+
+volumes:
+  hermes_postgres_data:
+    driver: local
+
+networks:
+  hermes_internal:
+    driver: bridge

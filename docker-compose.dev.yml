@@ -1,0 +1,47 @@
+# ============================================================================
+# Hermes Cockpit V0.2 – Isolierter Entwicklungs- & Test-Stack
+# ============================================================================
+# Verwendet eigene Ports (3001 / 5433) und ein getrenntes Volume,
+# damit Produktivdaten niemals berührt werden.
+
+services:
+  postgres-dev:
+    image: postgres:16-alpine
+    container_name: hermes-postgres-dev
+    environment:
+      POSTGRES_DB: hermes_dev
+      POSTGRES_USER: hermes_dev
+      POSTGRES_PASSWORD: dev_local_only_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - hermes_postgres_dev_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hermes_dev -d hermes_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  hermes-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hermes-cockpit-dev
+    depends_on:
+      postgres-dev:
+        condition: service_healthy
+    ports:
+      - "3001:3000"
+    environment:
+      NODE_ENV: development
+      PORT: 3000
+      HERMES_DATA_MODE: demo
+      DATABASE_URL: postgresql://hermes_dev:dev_local_only_password@postgres-dev:5432/hermes_dev
+      EMBEDDED_WORKER: "true"
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  hermes_postgres_dev_data:
+    driver: local

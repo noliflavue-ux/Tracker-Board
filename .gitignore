@@ -1,8 +1,35 @@
+# Abhängigkeiten & Build-Ausgaben
 node_modules/
-build/
 dist/
-coverage/
-.DS_Store
+build/
+.vite/
+*.tsbuildinfo
+
+# Umgebungsvariablen & Geheimnisse (NIEMALS committen)
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.crt
+
+# Lokale Laufzeitdaten, Backups & Entwicklungs-DB
+data/
+backups/
+*.sqlite
+*.db
+*.sql.bak
+
+# Logs & temporäre Dateien
+logs/
 *.log
-.env*
-!.env.example
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.playwright-cli/
+test-results/
+tmp/
+
+# Google AI Studio temporäre Uploads / interne Artefakte
+public/assets/aistudio/
+.aistudio/
