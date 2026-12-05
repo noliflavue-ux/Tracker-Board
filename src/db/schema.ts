@@ -1,10 +1,12 @@
 import { sql } from 'drizzle-orm';
 import {
+  bigint,
   boolean,
   check,
   integer,
   jsonb,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   uniqueIndex,
@@ -381,4 +383,192 @@ export const serviceTokens = pgTable(
       sql`${table.role} IN ('admin', 'user', 'hermes_agent', 'n8n_service', 'readonly_integration')`
     ),
   ]
+);
+
+export const mailAccounts = pgTable(
+  'mail_accounts',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    providerPreset: text('provider_preset').notNull().default('standard_imap'),
+    emailAddress: text('email_address').notNull(),
+    username: text('username').notNull(),
+    imapHost: text('imap_host').notNull(),
+    imapPort: integer('imap_port').notNull().default(993),
+    imapTls: boolean('imap_tls').notNull().default(true),
+    smtpEnabled: boolean('smtp_enabled').notNull().default(false),
+    smtpHost: text('smtp_host'),
+    smtpPort: integer('smtp_port').default(587),
+    smtpTls: boolean('smtp_tls').notNull().default(true),
+    smtpFrom: text('smtp_from'),
+    secretEnvRef: text('secret_env_ref'),
+    encryptedPassword: text('encrypted_password'),
+    passwordIv: text('password_iv'),
+    passwordAuthTag: text('password_auth_tag'),
+    credentialKeyVersion: integer('credential_key_version').notNull().default(1),
+    credentialRotatedAt: timestamp('credential_rotated_at', { withTimezone: true }),
+    foldersJson: jsonb('folders_json').notNull().default(['INBOX']),
+    syncIntervalMinutes: integer('sync_interval_minutes').notNull().default(5),
+    idleEnabled: boolean('idle_enabled').notNull().default(true),
+    initialSyncSince: timestamp('initial_sync_since', { withTimezone: true }),
+    readOnlyMode: boolean('read_only_mode').notNull().default(true),
+    enabled: boolean('enabled').notNull().default(true),
+    syncStatus: text('sync_status').notNull().default('idle'),
+    lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),
+    lastError: text('last_error'),
+    pendingMessagesCount: integer('pending_messages_count').notNull().default(0),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('mail_accounts_email_host_uq').on(table.emailAddress, table.imapHost)]
+);
+
+export const mailFolderCursors = pgTable(
+  'mail_folder_cursors',
+  {
+    accountId: text('account_id')
+      .notNull()
+      .references(() => mailAccounts.id, { onDelete: 'cascade' }),
+    folderPath: text('folder_path').notNull(),
+    uidValidity: bigint('uid_validity', { mode: 'number' }).notNull().default(0),
+    lastUid: bigint('last_uid', { mode: 'number' }).notNull().default(0),
+    highestModseq: text('highest_modseq'),
+    uidvalidityResetCount: integer('uidvalidity_reset_count').notNull().default(0),
+    lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
+    lastError: text('last_error'),
+  },
+  (table) => [primaryKey({ columns: [table.accountId, table.folderPath] })]
+);
+
+export const rawEmails = pgTable(
+  'raw_emails',
+  {
+    id: text('id').primaryKey(),
+    canonicalMessageKey: text('canonical_message_key').notNull(),
+    messageId: text('message_id').notNull(),
+    accountId: text('account_id').references(() => mailAccounts.id, { onDelete: 'set null' }),
+    folderPath: text('folder_path'),
+    uid: bigint('uid', { mode: 'number' }),
+    uidValidity: bigint('uid_validity', { mode: 'number' }),
+    threadId: text('thread_id'),
+    inReplyTo: text('in_reply_to'),
+    referencesJson: jsonb('references_json').notNull().default([]),
+    sender: text('sender').notNull(),
+    recipientsJson: jsonb('recipients_json').notNull().default([]),
+    subject: text('subject').notNull(),
+    bodyText: text('body_text').notNull().default(''),
+    bodyHtml: text('body_html'),
+    quotedExcerpt: text('quoted_excerpt'),
+    attachmentsJson: jsonb('attachments_json').notNull().default([]),
+    receivedAt: timestamp('received_at', { withTimezone: true }).notNull(),
+    sourceOrigin: text('source_origin').notNull().default('imap_connector'),
+    processingStatus: text('processing_status').notNull().default('stored'),
+    linkedCaseId: text('linked_case_id').references(() => cases.id, { onDelete: 'set null' }),
+    proposalId: text('proposal_id'),
+    jobId: text('job_id'),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('raw_emails_canonical_key_uq').on(table.canonicalMessageKey)]
+);
+
+export const outboundEmails = pgTable('outbound_emails', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id').references(() => mailAccounts.id, { onDelete: 'set null' }),
+  caseId: text('case_id').references(() => cases.id, { onDelete: 'set null' }),
+  toAddressesJson: jsonb('to_addresses_json').notNull().default([]),
+  ccAddressesJson: jsonb('cc_addresses_json').notNull().default([]),
+  subject: text('subject').notNull(),
+  bodyText: text('body_text').notNull(),
+  inReplyTo: text('in_reply_to'),
+  referencesJson: jsonb('references_json').notNull().default([]),
+  draftedBy: text('drafted_by').notNull().default('Hermes'),
+  approvalId: text('approval_id').references(() => approvals.id, { onDelete: 'set null' }),
+  approvalStatus: text('approval_status').notNull().default('pending'),
+  autoSendRuleId: text('auto_send_rule_id'),
+  parameterHash: text('parameter_hash').notNull(),
+  sendStatus: text('send_status').notNull().default('awaiting_approval'),
+  smtpMessageId: text('smtp_message_id'),
+  attempts: integer('attempts').notNull().default(0),
+  lastError: text('last_error'),
+  sentAt: timestamp('sent_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const scheduledAutomations = pgTable(
+  'scheduled_automations',
+  {
+    id: text('id').primaryKey(),
+    key: text('key').notNull(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    category: text('category').notNull().default('monitoring'),
+    responsibleComponent: text('responsible_component').notNull().default('hermes-worker'),
+    enabled: boolean('enabled').notNull().default(true),
+    scheduleKind: text('schedule_kind').notNull().default('interval'),
+    intervalMinutes: integer('interval_minutes'),
+    timeOfDayBerlin: text('time_of_day_berlin'),
+    dayOfWeekBerlin: integer('day_of_week_berlin'),
+    timezone: text('timezone').notNull().default('Europe/Berlin'),
+    catchUpMissed: boolean('catch_up_missed').notNull().default(true),
+    nextRunAt: timestamp('next_run_at', { withTimezone: true }).notNull(),
+    lastRunAt: timestamp('last_run_at', { withTimezone: true }),
+    lastOutcome: text('last_outcome').notNull().default('never'),
+    lastProcessedCount: integer('last_processed_count').notNull().default(0),
+    lastSummary: text('last_summary'),
+    lastError: text('last_error'),
+    retryCount: integer('retry_count').notNull().default(0),
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    configJson: jsonb('config_json').notNull().default({}),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('scheduled_automations_key_uq').on(table.key)]
+);
+
+export const automationRuns = pgTable('automation_runs', {
+  id: text('id').primaryKey(),
+  automationKey: text('automation_key')
+    .notNull()
+    .references(() => scheduledAutomations.key, { onDelete: 'cascade' }),
+  triggerSource: text('trigger_source').notNull().default('scheduler'),
+  triggeredBy: text('triggered_by').notNull().default('hermes-worker'),
+  status: text('status').notNull().default('running'),
+  processedCount: integer('processed_count').notNull().default(0),
+  summary: text('summary').notNull().default(''),
+  errorMessage: text('error_message'),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull().defaultNow(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+});
+
+export const agentWorkOrders = pgTable(
+  'agent_work_orders',
+  {
+    id: text('id').primaryKey(),
+    caseId: text('case_id').references(() => cases.id, { onDelete: 'set null' }),
+    caseNumber: text('case_number'),
+    title: text('title').notNull(),
+    description: text('description').notNull(),
+    sourceRefsJson: jsonb('source_refs_json').notNull().default([]),
+    allowedToolsJson: jsonb('allowed_tools_json').notNull().default([]),
+    permissionScope: text('permission_scope').notNull().default('tier1_only'),
+    priority: text('priority').notNull().default('Normal'),
+    dueAt: timestamp('due_at', { withTimezone: true }),
+    status: text('status').notNull().default('open'),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(3),
+    leaseOwner: text('lease_owner'),
+    leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+    resultJson: jsonb('result_json'),
+    evidenceJson: jsonb('evidence_json').notNull().default([]),
+    approvalStatus: text('approval_status').notNull().default('not_required'),
+    approvalId: text('approval_id').references(() => approvals.id, { onDelete: 'set null' }),
+    idempotencyKey: text('idempotency_key').notNull(),
+    createdBy: text('created_by').notNull().default('System'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [uniqueIndex('agent_work_orders_idem_uq').on(table.idempotencyKey)]
 );

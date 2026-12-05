@@ -18,6 +18,7 @@ import {
   Settings,
   ShieldCheck,
   Target,
+  Timer,
   X,
 } from 'lucide-react';
 import type { HermesDatabaseState } from '../engine/types';
@@ -63,6 +64,8 @@ function getNavIcon(id: NavModuleId) {
       return Target;
     case 'hermes_activity':
       return Bot;
+    case 'automations':
+      return Timer;
     case 'system_status':
       return Server;
     case 'settings':

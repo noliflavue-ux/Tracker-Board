@@ -334,6 +334,181 @@ export function createHermesMcpServer(db: HermesDatabaseHandle, identity: AuthId
     async (args) => runTool('finance_execute_payment', args, true)
   );
 
+  // --- V0.3 Standalone Agent Work Orders, Email Handoff & Approval-Gated SMTP Drafts ---
+  server.registerTool(
+    'work_order_list',
+    {
+      description: 'Listet offene oder aktive autonome Hermes-Arbeitsaufträge aus PostgreSQL.',
+      inputSchema: {
+        status: z.string().optional(),
+        limit: z.number().int().min(1).max(100).default(25),
+      },
+    },
+    async (args) => {
+      const { listAgentWorkOrders } = await import('../server/workOrders');
+      const orders = await listAgentWorkOrders(db, { status: args.status, limit: args.limit });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, workOrders: orders }, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    'work_order_create',
+    {
+      description: 'Legt einen dauerhaften Hermes-Arbeitsauftrag mit Werkzeug- und Berechtigungsumfang an.',
+      inputSchema: {
+        caseId: z.string().optional(),
+        caseNumber: z.string().optional(),
+        title: z.string().min(2),
+        description: z.string().min(2),
+        sourceRefs: z.array(z.string()).optional(),
+        allowedTools: z.array(z.string()).optional(),
+        permissionScope: z.enum(['readonly', 'tier1_only', 'tier2_with_approval']).default('tier1_only'),
+        priority: z.enum(['Niedrig', 'Normal', 'Hoch', 'Kritisch']).default('Normal'),
+        dueAt: z.string().optional(),
+        idempotencyKey: z.string().optional(),
+      },
+    },
+    async (args) => {
+      if (!canWrite) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: 'Kein Schreibzugriff.' }) }],
+        };
+      }
+      const { createAgentWorkOrder } = await import('../server/workOrders');
+      const res = await createAgentWorkOrder(db, { ...args, createdBy: identity.displayName });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, ...res }, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    'work_order_claim',
+    {
+      description: 'Übernimmt den nächsten offenen Arbeitsauftrag atomar mit PostgreSQL-Lease-Sperre (Pull-Verfahren ohne Doppelbearbeitung).',
+      inputSchema: {
+        leaseOwner: z.string().optional(),
+        specificWorkOrderId: z.string().optional(),
+      },
+    },
+    async (args) => {
+      if (!canWrite) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: 'Kein Schreibzugriff.' }) }],
+        };
+      }
+      const { claimNextAgentWorkOrder } = await import('../server/workOrders');
+      const claimed = await claimNextAgentWorkOrder(db, args.leaseOwner || `mcp:${identity.subject}`, {
+        specificWorkOrderId: args.specificWorkOrderId,
+      });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, workOrder: claimed }, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    'work_order_complete',
+    {
+      description: 'Schließt einen übernommenen Hermes-Arbeitsauftrag mit strukturiertem Ergebnis und Nachweisen ab.',
+      inputSchema: {
+        workOrderId: z.string().min(1),
+        status: z.enum(['completed', 'awaiting_approval', 'failed']).default('completed'),
+        result: z.record(z.string(), z.unknown()).default({}),
+        evidence: z
+          .array(
+            z.object({
+              type: z.string(),
+              ref: z.string(),
+              summary: z.string(),
+            })
+          )
+          .optional(),
+      },
+    },
+    async (args) => {
+      if (!canWrite) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: 'Kein Schreibzugriff.' }) }],
+        };
+      }
+      const { completeAgentWorkOrder } = await import('../server/workOrders');
+      const updated = await completeAgentWorkOrder(db, args.workOrderId, {
+        status: args.status,
+        result: args.result,
+        evidence: args.evidence,
+      });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: Boolean(updated), workOrder: updated }, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    'email_handoff_event',
+    {
+      description: 'Übergibt eine von Hermes bereits erfasste E-Mail mit kanonischer Dublettenprüfung gegen den integrierten IMAP-Connector.',
+      inputSchema: {
+        messageId: z.string().min(3),
+        sender: z.string().min(3),
+        subject: z.string().min(1),
+        body: z.string().min(1),
+        receivedAt: z.string().optional(),
+      },
+    },
+    async (args) => {
+      if (!canWrite) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: 'Kein Schreibzugriff.' }) }],
+        };
+      }
+      const { ingestEmailWithCanonicalDedup } = await import('../server/mail/imapConnector');
+      const res = await ingestEmailWithCanonicalDedup(db, {
+        ...args,
+        sourceOrigin: 'hermes_agent',
+      });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, ...res }, null, 2) }],
+      };
+    }
+  );
+
+  server.registerTool(
+    'email_draft_reply',
+    {
+      description: 'Bereitet einen SMTP-Antwortentwurf vor und erstellt zwingend eine menschliche Stufe-2-Freigabe vor dem Versand.',
+      inputSchema: {
+        accountId: z.string().min(1),
+        caseId: z.string().optional(),
+        toAddresses: z.array(z.string().email()).min(1),
+        subject: z.string().min(1),
+        bodyText: z.string().min(1),
+      },
+    },
+    async (args) => {
+      if (!canWrite) {
+        return {
+          isError: true,
+          content: [{ type: 'text' as const, text: JSON.stringify({ ok: false, error: 'Kein Schreibzugriff.' }) }],
+        };
+      }
+      const { draftOutboundEmailWithApproval } = await import('../server/mail/smtpConnector');
+      const res = await draftOutboundEmailWithApproval(db, {
+        ...args,
+        draftedBy: 'Hermes',
+      });
+      return {
+        content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, ...res }, null, 2) }],
+      };
+    }
+  );
+
   return server;
 }
 

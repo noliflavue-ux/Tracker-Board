@@ -65,6 +65,8 @@ export interface PersistentJobRow {
   sourceRef?: string;
   attempts: number;
   maxAttempts: number;
+  deferredCount: number;
+  waitingReason?: string;
   nextRunAt: string;
   leaseOwner?: string;
   leaseExpiresAt?: string;
@@ -379,6 +381,8 @@ export async function loadStateFromDb(db: HermesDatabaseHandle): Promise<HermesD
       idempotencyKey: String(r.idempotency_key),
       attempts: Number(r.attempts),
       maxAttempts: Number(r.max_attempts),
+      deferredCount: Number(r.deferred_count ?? 0),
+      waitingReason: r.waiting_reason ? String(r.waiting_reason) : undefined,
       payloadSummary: String(r.payload_summary),
       payloadJson: parseJson(r.payload_json, {}),
       sourceRef: r.source_ref ? String(r.source_ref) : undefined,
@@ -970,7 +974,7 @@ export async function claimNextDueJob(
 
     const candidate = await tx.query<Record<string, unknown>>(
       `SELECT * FROM jobs
-       WHERE status = 'queued' AND next_run_at <= $1
+       WHERE status IN ('queued', 'waiting_for_service') AND next_run_at <= $1
        ORDER BY next_run_at ASC, created_at ASC
        LIMIT 1
        FOR UPDATE SKIP LOCKED`,
@@ -1002,6 +1006,8 @@ export async function claimNextDueJob(
       sourceRef: r.source_ref ? String(r.source_ref) : undefined,
       attempts: Number(r.attempts),
       maxAttempts: Number(r.max_attempts),
+      deferredCount: Number(r.deferred_count ?? 0),
+      waitingReason: r.waiting_reason ? String(r.waiting_reason) : undefined,
       nextRunAt: toIso(r.next_run_at),
       leaseOwner: r.lease_owner ? String(r.lease_owner) : undefined,
       leaseExpiresAt: toOptionalIso(r.lease_expires_at),
@@ -1066,6 +1072,39 @@ export async function markJobFailedWithBackoff(
     [jobId, nextStatus, nextRunAt, errorMessage]
   );
   return { status: nextStatus, nextRunAt };
+}
+
+/**
+ * Defers a job when an external/local service (e.g. Mac mini Ollama server powered off for days)
+ * is temporarily unreachable WITHOUT consuming permanent error attempts or moving to dead_letter!
+ */
+export async function deferJobForServiceOutage(
+  db: HermesDatabaseHandle,
+  jobId: string,
+  reason: string,
+  retryDelayMs = 60_000
+): Promise<{ status: 'waiting_for_service'; deferredCount: number; nextRunAt: string }> {
+  const nextRunAt = new Date(Date.now() + Math.max(50, retryDelayMs)).toISOString();
+  const res = await db.sql.query<{ deferred_count: number }>(
+    `UPDATE jobs
+     SET status = 'waiting_for_service',
+         attempts = GREATEST(0, attempts - 1),
+         deferred_count = deferred_count + 1,
+         waiting_reason = $2,
+         last_error = $2,
+         lease_owner = NULL,
+         lease_expires_at = NULL,
+         next_run_at = $3,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING deferred_count`,
+    [jobId, reason, nextRunAt]
+  );
+  return {
+    status: 'waiting_for_service',
+    deferredCount: Number(res.rows[0]?.deferred_count ?? 1),
+    nextRunAt,
+  };
 }
 
 export async function requeueJobForManualRetry(

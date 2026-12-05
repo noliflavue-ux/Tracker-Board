@@ -837,10 +837,16 @@ test('T11–T15: Ollama Live-Test, Offline-Queue->Online-Ausführung, Backoff/DL
     });
     assert.equal(dlqJob.inserted, true);
 
-    const attempt1 = await processNextDueJob(appSrv.db, 'test-worker', { baseBackoffMs: 10 });
+    const attempt1 = await processNextDueJob(appSrv.db, 'test-worker', {
+      baseBackoffMs: 10,
+      countServiceOutageAsFailure: true,
+    });
     assert.equal(attempt1?.outcome, 'requeued');
     await new Promise((r) => setTimeout(r, 30));
-    const attempt2 = await processNextDueJob(appSrv.db, 'test-worker', { baseBackoffMs: 10 });
+    const attempt2 = await processNextDueJob(appSrv.db, 'test-worker', {
+      baseBackoffMs: 10,
+      countServiceOutageAsFailure: true,
+    });
     assert.equal(attempt2?.outcome, 'dead_letter');
 
     const afterDlq = await loadStateFromDb(appSrv.db);
@@ -1294,7 +1300,7 @@ test('T24 (Statische Prüfung): Docker-Compose, Worker-Service, Volumes & Health
   const composeDev = fs.readFileSync(path.resolve(process.cwd(), 'docker-compose.dev.yml'), 'utf-8');
   const dockerfile = fs.readFileSync(path.resolve(process.cwd(), 'Dockerfile'), 'utf-8');
   const n8nWorkflow = JSON.parse(
-    fs.readFileSync(path.resolve(process.cwd(), 'integrations/n8n/hermes-email-ingest-workflow.json'), 'utf-8')
+    fs.readFileSync(path.resolve(process.cwd(), 'integrations/legacy-n8n-examples/hermes-email-ingest-workflow.json'), 'utf-8')
   ) as { nodes?: unknown[] };
 
   assert.ok(compose.includes('postgres:16-alpine'));

@@ -1,7 +1,7 @@
 {
   "name": "hermes-cockpit",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -16,21 +16,27 @@
     "lint": "tsc --noEmit",
     "test": "tsx --test src/engine/caseEngine.test.ts",
     "test:integration": "tsx --test src/tests/v02.integration.test.ts",
-    "test:all": "tsx --test src/engine/caseEngine.test.ts src/tests/v02.integration.test.ts"
+    "test:v03": "tsx --test src/tests/v03.standalone.test.ts",
+    "test:all": "tsx --test src/engine/caseEngine.test.ts src/tests/v02.integration.test.ts src/tests/v03.standalone.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.1",
     "@google/genai": "^2.4.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/mailparser": "^3.9.0",
+    "@types/nodemailer": "^8.0.2",
     "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "drizzle-kit": "^0.31.11",
     "drizzle-orm": "^0.45.4",
     "express": "^4.21.2",
+    "imapflow": "^2.12.2",
     "lucide-react": "^0.546.0",
+    "mailparser": "^3.15.2",
     "motion": "^12.23.24",
+    "nodemailer": "^10.6.3",
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

@@ -344,11 +344,20 @@ export interface GoalRecord {
 
 export interface ProcessingJob {
   id: string;
-  kind: 'email_classify' | 'vikunja_sync' | 'paperless_link' | 'daily_briefing' | 'ollama_extract';
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'dead_letter';
+  kind:
+    | 'email_classify'
+    | 'vikunja_sync'
+    | 'paperless_link'
+    | 'daily_briefing'
+    | 'ollama_extract'
+    | 'imap_sync'
+    | 'smtp_send';
+  status: 'queued' | 'running' | 'waiting_for_service' | 'completed' | 'failed' | 'dead_letter';
   idempotencyKey?: string;
   attempts: number;
   maxAttempts: number;
+  deferredCount?: number;
+  waitingReason?: string;
   payloadSummary: string;
   payloadJson?: Record<string, unknown>;
   sourceRef?: string;
@@ -368,7 +377,17 @@ export interface AuditLogEntry {
   actorRole?: AuthRole | 'system';
   actorSubject?: string;
   action: string;
-  targetType: 'case' | 'project' | 'goal' | 'approval' | 'security' | 'integration' | 'mcp';
+  targetType:
+    | 'case'
+    | 'project'
+    | 'goal'
+    | 'approval'
+    | 'security'
+    | 'integration'
+    | 'mcp'
+    | 'mail'
+    | 'automation'
+    | 'work_order';
   targetId: string;
   summary: string;
   tier: PermissionTier;
@@ -376,7 +395,21 @@ export interface AuditLogEntry {
 }
 
 export interface IntegrationHealth {
-  id: 'backend' | 'database' | 'vikunja' | 'n8n' | 'paperless' | 'immodock' | 'hermes' | 'ollama' | 'telegram';
+  id:
+    | 'backend'
+    | 'database'
+    | 'mail'
+    | 'imap_mail'
+    | 'smtp_mail'
+    | 'scheduler'
+    | 'vikunja'
+    | 'n8n'
+    | 'paperless'
+    | 'immodock'
+    | 'hermes'
+    | 'ollama'
+    | 'telegram'
+    | 'github';
   name: string;
   role: string;
   status: 'operational' | 'simulated_mock' | 'degraded' | 'offline';
@@ -401,6 +434,11 @@ export interface SystemSettings {
   cloudModel: string;
   vikunjaBaseUrl: string;
   vikunjaDefaultProjectId: number;
+  paperlessBaseUrl?: string;
+  immodockBaseUrl?: string;
+  telegramChatId?: string;
+  telegramEnabled?: boolean;
+  githubDefaultRepo?: string;
   eveningBriefingTime: string; // "19:00"
   timezone: string; // "Europe/Berlin"
   quietHoursStart: string;
@@ -412,14 +450,194 @@ export interface EnvSecretStatus {
   databaseDriver: 'postgresql' | 'pglite_dev';
   databaseLabel: string;
   isProductionDatabase: boolean;
+  credentialsKeyConfigured: boolean;
   ollamaTokenConfigured: boolean;
   cloudApiKeyConfigured: boolean;
   vikunjaTokenConfigured: boolean;
   vikunjaWebhookSecretConfigured: boolean;
   paperlessTokenConfigured: boolean;
+  immodockTokenConfigured: boolean;
+  telegramBotTokenConfigured: boolean;
+  githubTokenConfigured: boolean;
   n8nTokenConfigured: boolean;
   hermesAgentTokenConfigured: boolean;
   readonlyTokenConfigured: boolean;
+}
+
+// ============================================================================
+// V0.3 Standalone Types (IMAP/SMTP, Scheduler, Autonomous Agent Work Orders)
+// ============================================================================
+
+export interface MailFolderCursor {
+  accountId: string;
+  folderPath: string;
+  uidValidity: number;
+  lastUid: number;
+  highestModseq?: string;
+  uidvalidityResetCount: number;
+  lastSyncedAt?: string;
+  lastError?: string;
+}
+
+export interface MailAccountSummary {
+  id: string;
+  name: string;
+  providerPreset: 'icloud' | 'standard_imap';
+  emailAddress: string;
+  username: string;
+  imapHost: string;
+  imapPort: number;
+  imapTls: boolean;
+  smtpEnabled: boolean;
+  smtpHost?: string;
+  smtpPort?: number;
+  smtpTls: boolean;
+  smtpFrom?: string;
+  secretEnvRef?: string;
+  passwordConfigured: boolean;
+  credentialSource: 'env_secret' | 'encrypted_db' | 'missing';
+  credentialKeyVersion: number;
+  credentialRotatedAt?: string;
+  folders: string[];
+  syncIntervalMinutes: number;
+  idleEnabled: boolean;
+  initialSyncSince?: string;
+  readOnlyMode: boolean;
+  enabled: boolean;
+  syncStatus: 'idle' | 'syncing' | 'connected_idle' | 'ok' | 'error' | 'disabled';
+  lastSyncAt?: string;
+  lastError?: string;
+  pendingMessagesCount: number;
+  cursors: MailFolderCursor[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RawEmailRecord {
+  id: string;
+  canonicalMessageKey: string;
+  messageId: string;
+  accountId?: string;
+  folderPath?: string;
+  uid?: number;
+  uidValidity?: number;
+  threadId?: string;
+  inReplyTo?: string;
+  references: string[];
+  sender: string;
+  recipients: string[];
+  subject: string;
+  bodyText: string;
+  bodyHtml?: string;
+  quotedExcerpt?: string;
+  attachments: Array<{ filename: string; contentType: string; sizeBytes: number }>;
+  receivedAt: string;
+  sourceOrigin: 'imap_connector' | 'hermes_agent' | 'rest_api';
+  processingStatus: 'stored' | 'queued' | 'processed' | 'failed' | 'duplicate';
+  linkedCaseId?: string;
+  proposalId?: string;
+  jobId?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface OutboundEmailRecord {
+  id: string;
+  accountId?: string;
+  caseId?: string;
+  toAddresses: string[];
+  ccAddresses: string[];
+  subject: string;
+  bodyText: string;
+  inReplyTo?: string;
+  references: string[];
+  draftedBy: string;
+  approvalId?: string;
+  approvalStatus: 'not_requested' | 'pending' | 'approved' | 'rejected';
+  autoSendRuleId?: string;
+  parameterHash: string;
+  sendStatus:
+    | 'draft'
+    | 'awaiting_approval'
+    | 'queued'
+    | 'sending'
+    | 'sent'
+    | 'failed'
+    | 'uncertain_manual_check'
+    | 'blocked';
+  smtpMessageId?: string;
+  attempts: number;
+  lastError?: string;
+  sentAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduledAutomationRecord {
+  id: string;
+  key: string;
+  name: string;
+  description: string;
+  category: string;
+  responsibleComponent: string;
+  enabled: boolean;
+  scheduleKind: 'interval' | 'daily_berlin' | 'weekly_berlin' | 'oneshot';
+  intervalMinutes?: number;
+  timeOfDayBerlin?: string;
+  dayOfWeekBerlin?: number;
+  timezone: string;
+  catchUpMissed: boolean;
+  nextRunAt: string;
+  lastRunAt?: string;
+  lastOutcome: 'never' | 'running' | 'success' | 'partial' | 'error';
+  lastProcessedCount: number;
+  lastSummary?: string;
+  lastError?: string;
+  retryCount: number;
+  leaseOwner?: string;
+  leaseExpiresAt?: string;
+  config: Record<string, unknown>;
+  updatedAt: string;
+}
+
+export interface AutomationRunRecord {
+  id: string;
+  automationKey: string;
+  triggerSource: 'scheduler' | 'manual' | 'catchup' | 'agent';
+  triggeredBy: string;
+  status: 'running' | 'success' | 'partial' | 'error';
+  processedCount: number;
+  summary: string;
+  errorMessage?: string;
+  startedAt: string;
+  finishedAt?: string;
+}
+
+export interface AgentWorkOrderRecord {
+  id: string;
+  caseId?: string;
+  caseNumber?: string;
+  title: string;
+  description: string;
+  sourceRefs: string[];
+  allowedTools: string[];
+  permissionScope: 'readonly' | 'tier1_only' | 'tier2_with_approval';
+  priority: Urgency;
+  dueAt?: string;
+  status: 'open' | 'claimed' | 'in_progress' | 'awaiting_approval' | 'completed' | 'failed' | 'cancelled';
+  attempts: number;
+  maxAttempts: number;
+  leaseOwner?: string;
+  leaseExpiresAt?: string;
+  result?: Record<string, unknown>;
+  evidence: Array<{ ref: string; summary: string }>;
+  approvalStatus: 'not_required' | 'pending' | 'approved' | 'rejected';
+  approvalId?: string;
+  idempotencyKey: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface HermesDatabaseState {

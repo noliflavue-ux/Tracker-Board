@@ -163,6 +163,10 @@ export const settingsPatchSchema = z
     cloudModel: z.string().trim().min(1).max(120).optional(),
     vikunjaBaseUrl: httpUrlSchema.optional(),
     vikunjaDefaultProjectId: z.number().int().min(1).max(1_000_000).optional(),
+    paperlessBaseUrl: httpUrlSchema.or(z.literal('')).optional(),
+    immodockBaseUrl: httpUrlSchema.or(z.literal('')).optional(),
+    telegramChatId: z.string().trim().max(80).optional(),
+    githubDefaultRepo: z.string().trim().max(200).optional(),
     eveningBriefingTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     timezone: z.string().trim().min(2).max(60).optional(),
     quietHoursStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
@@ -198,3 +202,116 @@ export const mcpCallSchema = z.object({
 export const restoreBackupSchema = z.object({
   rawJson: z.string().min(10).max(20_000_000),
 });
+
+// ============================================================================
+// V0.3 Standalone Schemas (IMAP/SMTP, Scheduler, Work Orders, Direct Adapters)
+// ============================================================================
+
+const hostStringSchema = z
+  .string()
+  .trim()
+  .min(2)
+  .max(255)
+  .regex(/^[a-zA-Z0-9._:-]+$/, 'Ungültiger Hostname.');
+
+export const createMailAccountSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  providerPreset: z.enum(['icloud', 'standard_imap']).default('standard_imap'),
+  emailAddress: z.string().trim().email('Gültige E-Mail-Adresse erforderlich.').max(200),
+  username: z.string().trim().min(1).max(200),
+  imapHost: hostStringSchema,
+  imapPort: z.number().int().min(1).max(65535).default(993),
+  imapTls: z.boolean().default(true),
+  smtpEnabled: z.boolean().default(false),
+  smtpHost: hostStringSchema.optional(),
+  smtpPort: z.number().int().min(1).max(65535).optional(),
+  smtpTls: z.boolean().default(true),
+  smtpFrom: z.string().trim().email().max(200).optional(),
+  password: z.string().min(1).max(256).optional(),
+  secretEnvRef: z
+    .string()
+    .trim()
+    .regex(/^[A-Z][A-Z0-9_]{2,63}$/, 'Secret-Name muss z. B. MAIL_SECRET_ICLOUD entsprechen.')
+    .optional(),
+  folders: z.array(z.string().trim().min(1).max(120)).min(1).max(30).default(['INBOX']),
+  syncIntervalMinutes: z.number().int().min(1).max(1440).default(5),
+  idleEnabled: z.boolean().default(true),
+  initialSyncSince: z.string().min(10).max(60).optional(),
+  readOnlyMode: z.boolean().default(true),
+  enabled: z.boolean().default(true),
+});
+
+export const updateMailAccountSchema = createMailAccountSchema.partial();
+
+export const rotateMailSecretSchema = z.object({
+  newPassword: z.string().min(1).max(256).optional(),
+});
+
+export const testMailConnectionSchema = z.object({
+  imapHost: hostStringSchema,
+  imapPort: z.number().int().min(1).max(65535).default(993),
+  imapTls: z.boolean().default(true),
+  username: z.string().trim().min(1).max(200),
+  password: z.string().min(1).max(256),
+  smtpHost: hostStringSchema.optional(),
+  smtpPort: z.number().int().min(1).max(65535).optional(),
+  smtpTls: z.boolean().optional(),
+});
+
+export const draftOutboundEmailSchema = z.object({
+  accountId: z.string().trim().min(1).max(120),
+  caseId: z.string().trim().min(1).max(120).optional(),
+  toAddresses: z.array(z.string().trim().email()).min(1).max(20),
+  ccAddresses: z.array(z.string().trim().email()).max(20).optional(),
+  subject: z.string().trim().min(1).max(300),
+  bodyText: z.string().trim().min(1).max(40_000),
+  inReplyTo: z.string().trim().max(240).optional(),
+  references: z.array(z.string().trim().max(240)).max(20).optional(),
+  autoSendRuleId: z.string().trim().max(120).optional(),
+});
+
+export const updateAutomationSchema = z.object({
+  enabled: z.boolean().optional(),
+  intervalMinutes: z.number().int().min(1).max(10_080).optional(),
+  timeOfDayBerlin: z.string().regex(/^\d{2}:\d{2}$/).optional(),
+  dayOfWeekBerlin: z.number().int().min(0).max(6).optional(),
+  catchUpMissed: z.boolean().optional(),
+});
+
+export const createWorkOrderSchema = z.object({
+  caseId: z.string().trim().min(1).max(120).optional(),
+  caseNumber: z.string().trim().max(60).optional(),
+  title: z.string().trim().min(2).max(240),
+  description: z.string().trim().min(2).max(4000),
+  sourceRefs: z.array(z.string().trim().max(240)).max(30).optional(),
+  allowedTools: z.array(z.string().trim().max(80)).max(30).optional(),
+  permissionScope: z.enum(['readonly', 'tier1_only', 'tier2_with_approval']).default('tier1_only'),
+  priority: urgencyEnum.default('Normal'),
+  dueAt: z.string().min(10).max(60).optional(),
+  idempotencyKey: z.string().trim().max(160).optional(),
+});
+
+export const claimWorkOrderSchema = z.object({
+  leaseOwner: z.string().trim().min(2).max(120).optional(),
+  leaseDurationMs: z.number().int().min(10_000).max(3_600_000).optional(),
+  specificWorkOrderId: z.string().trim().max(120).optional(),
+});
+
+export const completeWorkOrderSchema = z.object({
+  leaseOwner: z.string().trim().max(120).optional(),
+  status: z.enum(['completed', 'awaiting_approval', 'failed']).default('completed'),
+  result: z.record(z.string(), z.unknown()).default({}),
+  evidence: z
+    .array(
+      z.object({
+        type: z.string().trim().min(1).max(60),
+        ref: z.string().trim().min(1).max(240),
+        summary: z.string().trim().min(1).max(500),
+      })
+    )
+    .max(20)
+    .optional(),
+  approvalId: z.string().trim().max(120).optional(),
+  approvalStatus: z.enum(['not_required', 'pending', 'approved', 'rejected']).optional(),
+});
+

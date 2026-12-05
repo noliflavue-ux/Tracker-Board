@@ -1,10 +1,16 @@
 import type {
+  AgentWorkOrderRecord,
   AuthIdentity,
   AuthRole,
+  AutomationRunRecord,
   CaseTypeId,
   EnvSecretStatus,
   HermesDatabaseState,
+  MailAccountSummary,
+  OutboundEmailRecord,
   ProjectRecord,
+  RawEmailRecord,
+  ScheduledAutomationRecord,
   SystemSettings,
   Urgency,
   WorkflowDefinition,
@@ -307,4 +313,190 @@ export const hermesApi = {
     }),
 
   resetDemo: () => apiFetch<{ ok: boolean; state: HermesDatabaseState }>('/api/reset-demo', { method: 'POST' }),
+
+  // V0.3 Standalone IMAP / SMTP Mail Accounts
+  listMailAccounts: () => apiFetch<{ accounts: MailAccountSummary[] }>('/api/mail-accounts'),
+
+  createMailAccount: (payload: {
+    name: string;
+    providerPreset: 'icloud' | 'standard_imap';
+    emailAddress: string;
+    imapHost: string;
+    imapPort: number;
+    imapTls: boolean;
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpTls?: boolean;
+    smtpEnabled?: boolean;
+    username: string;
+    password?: string;
+    secretEnvRef?: string;
+    folders: string[];
+    syncIntervalMinutes: number;
+    idleEnabled: boolean;
+    readOnlyMode: boolean;
+    initialSyncSince?: string;
+    enabled: boolean;
+  }) =>
+    apiFetch<{ account: MailAccountSummary }>('/api/mail-accounts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMailAccount: (
+    id: string,
+    patch: Partial<{
+      name: string;
+      imapHost: string;
+      imapPort: number;
+      imapTls: boolean;
+      smtpHost: string;
+      smtpPort: number;
+      smtpTls: boolean;
+      smtpEnabled: boolean;
+      folders: string[];
+      syncIntervalMinutes: number;
+      idleEnabled: boolean;
+      readOnlyMode: boolean;
+      initialSyncSince: string;
+      enabled: boolean;
+      password: string;
+      secretEnvRef: string;
+    }>
+  ) =>
+    apiFetch<{ account: MailAccountSummary }>(`/api/mail-accounts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  deleteMailAccount: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/mail-accounts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  rotateMailSecret: (id: string, newPassword?: string) =>
+    apiFetch<{ account: MailAccountSummary }>(`/api/mail-accounts/${encodeURIComponent(id)}/rotate-secret`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
+
+  testMailConnection: (payload: {
+    imapHost: string;
+    imapPort: number;
+    imapTls: boolean;
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpTls?: boolean;
+    username: string;
+    password: string;
+  }) =>
+    apiFetch<{
+      imap: { reachable: boolean; latencyMs: number; folders?: string[]; error?: string };
+      smtp?: { reachable: boolean; latencyMs: number; error?: string };
+    }>('/api/mail-accounts/test', { method: 'POST', body: JSON.stringify(payload) }),
+
+  testSavedMailAccount: (id: string) =>
+    apiFetch<{
+      imap: { reachable: boolean; latencyMs: number; folders?: string[]; error?: string };
+      smtp?: { reachable: boolean; latencyMs: number; error?: string };
+    }>(`/api/mail-accounts/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  syncMailAccountNow: (id: string) =>
+    apiFetch<{
+      report: {
+        ok: boolean;
+        totalNewMessages: number;
+        totalQueuedJobs: number;
+        folders: Array<{ folderPath: string; fetchedCount: number; storedNewCount: number; duplicateCount: number }>;
+        error?: string;
+      };
+      accounts: MailAccountSummary[];
+    }>(`/api/mail-accounts/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+
+  listRawEmails: (limit = 40) =>
+    apiFetch<{ emails: RawEmailRecord[] }>(`/api/mail/raw-emails?limit=${limit}`),
+
+  listOutboundEmails: () => apiFetch<{ outbound: OutboundEmailRecord[] }>('/api/mail/outbound'),
+
+  draftOutboundEmail: (payload: {
+    accountId: string;
+    caseId?: string;
+    toAddresses: string[];
+    ccAddresses?: string[];
+    subject: string;
+    bodyText: string;
+    inReplyTo?: string;
+  }) =>
+    apiFetch<{ outbound: OutboundEmailRecord; approvalId: string | null }>('/api/mail/outbound/draft', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  sendOutboundEmail: (id: string) =>
+    apiFetch<{ ok: boolean; record: OutboundEmailRecord; error?: string }>(
+      `/api/mail/outbound/${encodeURIComponent(id)}/send`,
+      { method: 'POST' }
+    ),
+
+  // V0.3 Built-in PostgreSQL Scheduler & Automations
+  listAutomations: () =>
+    apiFetch<{ automations: ScheduledAutomationRecord[]; recentRuns: AutomationRunRecord[] }>('/api/automations'),
+
+  updateAutomation: (
+    key: string,
+    patch: { enabled?: boolean; intervalMinutes?: number; timeOfDayBerlin?: string }
+  ) =>
+    apiFetch<{
+      automation: ScheduledAutomationRecord;
+      automations: ScheduledAutomationRecord[];
+      recentRuns: AutomationRunRecord[];
+    }>(`/api/automations/${encodeURIComponent(key)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  runAutomationNow: (key: string) =>
+    apiFetch<{
+      run: AutomationRunRecord;
+      automations: ScheduledAutomationRecord[];
+      recentRuns: AutomationRunRecord[];
+    }>(`/api/automations/${encodeURIComponent(key)}/run`, { method: 'POST' }),
+
+  // V0.3 Autonomous Hermes Agent Work Orders
+  listWorkOrders: () => apiFetch<{ workOrders: AgentWorkOrderRecord[] }>('/api/agent-work-orders'),
+
+  createWorkOrder: (payload: {
+    caseId?: string;
+    title: string;
+    description: string;
+    permissionScope?: AgentWorkOrderRecord['permissionScope'];
+    priority?: Urgency;
+  }) =>
+    apiFetch<{ workOrder: AgentWorkOrderRecord; created: boolean }>('/api/agent-work-orders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // V0.3 Direct Native Integrations (Telegram, Paperless, ImmoDock, GitHub)
+  testTelegram: () =>
+    apiFetch<{ configured: boolean; reachable: boolean; botUsername?: string; latencyMs: number; error?: string }>(
+      '/api/integrations/telegram/test',
+      { method: 'POST' }
+    ),
+
+  sendTelegramBriefing: () =>
+    apiFetch<{ telegram: { ok: boolean; messageId?: number; error?: string } }>(
+      '/api/integrations/telegram/briefing',
+      { method: 'POST' }
+    ),
+
+  testPaperless: (baseUrl?: string) =>
+    apiFetch<{ configured: boolean; reachable: boolean; baseUrl: string; documentCount?: number; latencyMs: number; error?: string }>(
+      '/api/integrations/paperless/test',
+      { method: 'POST', body: JSON.stringify({ baseUrl }) }
+    ),
+
+  testImmodock: (baseUrl?: string) =>
+    apiFetch<{ configured: boolean; reachable: boolean; baseUrl: string; latencyMs: number; error?: string }>(
+      '/api/integrations/immodock/test',
+      { method: 'POST', body: JSON.stringify({ baseUrl }) }
+    ),
 };

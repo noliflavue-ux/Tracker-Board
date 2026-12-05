@@ -14,6 +14,7 @@ export type NavModuleId =
   | 'goals'
   | 'hermes_activity'
   | 'approvals'
+  | 'automations'
   | 'settings'
   | 'system_status';
 
@@ -43,6 +44,7 @@ export const NAV_ITEMS: NavItemConfig[] = [
   { id: 'goals', label: 'Ziele', group: 'Planung & Steuerung' },
   { id: 'hermes_activity', label: 'Hermes-Aktivitäten', group: 'Planung & Steuerung' },
 
+  { id: 'automations', label: 'Automatisierungen', group: 'System' },
   { id: 'system_status', label: 'Systemstatus', group: 'System' },
   { id: 'settings', label: 'Einstellungen', group: 'System', alwaysVisible: true },
 ];

@@ -70,6 +70,9 @@ import {
   updateMilestoneSchema,
   vikunjaSyncSchema,
 } from './validation';
+import { isCredentialsMasterKeyConfigured } from './mail/crypto';
+import { storeRawEmailIdempotently, syncOutboundApprovalStatus } from './mail/mailRepository';
+import { registerV03StandaloneRoutes, type RegisterV03RoutesOptions } from './v03Routes';
 import { processNextDueJob } from './worker';
 
 export interface CreateHermesAppOptions {
@@ -77,6 +80,7 @@ export interface CreateHermesAppOptions {
   dataMode?: 'production' | 'demo';
   vikunjaApiTokenOverride?: string;
   vikunjaWebhookSecretOverride?: string;
+  v03?: RegisterV03RoutesOptions;
 }
 
 function timingSafeCompare(a: string, b: string): boolean {
@@ -174,7 +178,39 @@ function syncIntegrationStatuses(
     mcp.status = 'operational';
     mcp.modeLabel = 'Standard MCP (SDK)';
     mcp.endpoint = '/mcp (Streamable HTTP) & stdio';
-    mcp.detail = `${MCP_TOOL_CATALOG.length} Werkzeuge über @modelcontextprotocol/sdk mit RBAC-Authentifizierung.`;
+    mcp.detail = `${MCP_TOOL_CATALOG.length} Werkzeuge über @modelcontextprotocol/sdk + autonome Arbeitsaufträge (RBAC).`;
+  }
+
+  const paperless = next.integrations.find((i) => i.id === 'paperless');
+  if (paperless) {
+    paperless.endpoint = next.settings.paperlessBaseUrl || process.env.PAPERLESS_BASE_URL || '(nicht konfiguriert)';
+    const hasPaperless = Boolean(
+      (next.settings.paperlessBaseUrl || process.env.PAPERLESS_BASE_URL) && process.env.PAPERLESS_API_TOKEN
+    );
+    paperless.status = hasPaperless ? 'operational' : 'degraded';
+    paperless.modeLabel = hasPaperless ? 'Direkt-REST bereit' : 'Nicht konfiguriert';
+  }
+
+  const immodock = next.integrations.find((i) => i.id === 'immodock');
+  if (immodock) {
+    immodock.endpoint = next.settings.immodockBaseUrl || process.env.IMMODOCK_BASE_URL || '(nicht konfiguriert)';
+    const hasImmo = Boolean(next.settings.immodockBaseUrl || process.env.IMMODOCK_BASE_URL);
+    immodock.status = hasImmo ? 'operational' : 'degraded';
+    immodock.modeLabel = hasImmo ? 'Verknüpfung aktiv' : 'Nicht konfiguriert';
+  }
+
+  const telegram = next.integrations.find((i) => i.id === 'telegram');
+  if (telegram) {
+    const hasTelegram = Boolean(process.env.TELEGRAM_BOT_TOKEN && (next.settings.telegramChatId || process.env.TELEGRAM_CHAT_ID));
+    telegram.status = hasTelegram ? 'operational' : 'degraded';
+    telegram.modeLabel = hasTelegram ? 'Bot-API bereit' : 'Nicht konfiguriert';
+  }
+
+  const github = next.integrations.find((i) => i.id === 'github');
+  if (github) {
+    const hasGithub = Boolean(process.env.GITHUB_TOKEN?.trim());
+    github.status = hasGithub ? 'operational' : 'degraded';
+    github.modeLabel = hasGithub ? 'REST-API authentifiziert' : 'Öffentliche API (ohne Token)';
   }
 
   return next;
@@ -225,7 +261,7 @@ export function createHermesApp(
       res.status(503).json({
         ok: false,
         app: 'Hermes Cockpit',
-        version: '0.2.0',
+        version: '0.3.0',
         database: {
           ok: false,
           driver: db.driver,
@@ -242,7 +278,8 @@ export function createHermesApp(
       res.json({
         ok: true,
         app: 'Hermes Cockpit',
-        version: '0.2.0',
+        version: '0.3.0',
+        standaloneWithoutN8n: true,
         schemaVersion: state.schemaVersion,
         dataMode: state.dataMode,
         database: {
@@ -412,13 +449,17 @@ export function createHermesApp(
       databaseDriver: db.driver,
       databaseLabel: db.label,
       isProductionDatabase: db.isProductionDatabase,
+      credentialsKeyConfigured: isCredentialsMasterKeyConfigured(options.v03?.credentialsKeyOverride),
       ollamaTokenConfigured: Boolean(process.env.OLLAMA_API_TOKEN?.trim()),
       cloudApiKeyConfigured: Boolean(process.env.CLOUD_LLM_API_KEY?.trim() || process.env.OPENAI_API_KEY?.trim()),
       vikunjaTokenConfigured: Boolean((options.vikunjaApiTokenOverride ?? process.env.VIKUNJA_API_TOKEN)?.trim()),
       vikunjaWebhookSecretConfigured: Boolean(
         (options.vikunjaWebhookSecretOverride ?? process.env.VIKUNJA_WEBHOOK_SECRET)?.trim()
       ),
-      paperlessTokenConfigured: Boolean(process.env.PAPERLESS_API_TOKEN?.trim()),
+      paperlessTokenConfigured: Boolean((options.v03?.paperlessApiTokenOverride ?? process.env.PAPERLESS_API_TOKEN)?.trim()),
+      immodockTokenConfigured: Boolean(process.env.IMMODOCK_API_TOKEN?.trim()),
+      telegramBotTokenConfigured: Boolean((options.v03?.telegramBotTokenOverride ?? process.env.TELEGRAM_BOT_TOKEN)?.trim()),
+      githubTokenConfigured: Boolean(process.env.GITHUB_TOKEN?.trim()),
       n8nTokenConfigured: Boolean(process.env.N8N_SERVICE_TOKEN?.trim()),
       hermesAgentTokenConfigured: Boolean(process.env.HERMES_AGENT_TOKEN?.trim()),
       readonlyTokenConfigured: Boolean(process.env.READONLY_INTEGRATION_TOKEN?.trim()),
@@ -1180,6 +1221,9 @@ export function createHermesApp(
         });
         stampAuditActor(result.state, req.auth!);
         await persistStateTransactionally(db, result.state);
+        if (result.ok) {
+          await syncOutboundApprovalStatus(db, req.params.id, parsed.data.decision);
+        }
         const reloaded = await loadStateFromDb(db);
         if (!result.ok) {
           res.status(400).json({
@@ -1232,12 +1276,25 @@ export function createHermesApp(
         rawLlmJsonOverride: parsed.data.rawLlmJsonOverride,
       };
 
-      // Fast idempotency short-circuit before calling Ollama
-      if (current.processedMessageIds.includes(messageId)) {
+      // Canonical cross-channel & cross-account deduplication (prevents duplicates between IMAP Connector, REST API & Hermes Agent)
+      const rawRecord = await storeRawEmailIdempotently(db, {
+        messageId,
+        threadId: parsed.data.threadId,
+        inReplyTo: parsed.data.inReplyTo,
+        references: parsed.data.references,
+        sender: parsed.data.sender,
+        subject: parsed.data.subject,
+        bodyText: parsed.data.body,
+        receivedAt,
+        sourceOrigin: req.auth?.role === 'hermes_agent' ? 'hermes_agent' : 'rest_api',
+      });
+
+      if (!rawRecord.inserted || current.processedMessageIds.includes(messageId)) {
         res.json({
           result: {
             deduplicated: true,
-            reason: `E-Mail ${messageId} wurde bereits verarbeitet (Idempotenzschutz).`,
+            canonicalMessageKey: rawRecord.record.canonicalMessageKey,
+            reason: `E-Mail ${messageId} wurde bereits verarbeitet (kanonischer Kanal- & Konten-Idempotenzschutz).`,
           },
           state: syncIntegrationStatuses(current, db, getVikunjaClient(current).isConfigured()),
         });
@@ -1754,6 +1811,9 @@ export function createHermesApp(
       handleRouteError(res, err, 'Demo-Reset fehlgeschlagen.');
     }
   });
+
+  // V0.3 Standalone Routes: IMAP/SMTP Mail Connectors, Scheduler, Work Orders, Direct Integrations
+  registerV03StandaloneRoutes(app, db, authService, options.v03);
 
   return { app, authService };
 }

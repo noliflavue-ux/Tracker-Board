@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { LogOut, Moon, Plus, Search, Sun, X } from 'lucide-react';
 import { AiInboxView, ApprovalsView } from './components/AiInboxAndApprovalsView';
 import { AuthGate } from './components/AuthGate';
+import { AutomationsView } from './components/AutomationsView';
 import { CaseDetailDrawer } from './components/CaseDetailDrawer';
 import { CasesView } from './components/CasesView';
 import { CockpitDashboard } from './components/CockpitDashboard';
@@ -444,6 +445,15 @@ export default function App() {
                 const res = await hermesApi.callMcpTool(toolName, args);
                 await refreshState(res.state);
                 return res;
+              }}
+            />
+          )}
+
+          {activeNav === 'automations' && (
+            <AutomationsView
+              authIdentity={authIdentity}
+              onStatePossiblyChanged={async () => {
+                await refreshState();
               }}
             />
           )}

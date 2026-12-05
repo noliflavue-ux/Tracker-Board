@@ -6,12 +6,15 @@ import { createServer as createViteServer } from 'vite';
 import { createHermesDatabase, runMigrations, verifyDatabaseConnection } from './src/db/client';
 import { initializeDatabaseState } from './src/db/repository';
 import { createHermesApp } from './src/server/createApp';
+import { ensureBuiltInAutomations } from './src/server/scheduler';
 import { startBackgroundWorkerLoop } from './src/server/worker';
 
 async function startServer() {
   const nodeEnv = process.env.NODE_ENV ?? 'development';
   const isProd = nodeEnv === 'production';
-  const PORT = Number(process.env.PORT ?? 3000);
+  const PORT = isProd
+    ? Number(process.env.HERMES_PORT ?? process.env.PORT ?? 3000)
+    : Number(process.env.HERMES_PORT ?? 3000);
 
   // Explicit separation of demo vs. production data:
   // In production, ALWAYS default to clean empty production database.
@@ -34,6 +37,7 @@ async function startServer() {
   }
 
   await initializeDatabaseState(db, { dataMode });
+  await ensureBuiltInAutomations(db);
   console.log(`[Hermes DB] Bereit: ${db.label} (${db.endpointDisplay}) · Modus: ${dataMode}`);
 
   const { app } = createHermesApp(db, { nodeEnv, dataMode });
@@ -54,7 +58,7 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: { server: httpServer },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
       },
       appType: 'spa',
     });
@@ -68,7 +72,7 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Hermes Cockpit] V0.2 Server läuft auf http://0.0.0.0:${PORT} (${nodeEnv})`);
+    console.log(`[Hermes Cockpit] V0.3 Standalone Server (ohne n8n) läuft auf http://0.0.0.0:${PORT} (${nodeEnv})`);
   });
 
   const shutdown = async () => {

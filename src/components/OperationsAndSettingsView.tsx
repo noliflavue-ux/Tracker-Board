@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { McpToolSpec } from '../engine/caseEngine';
 import type {
+  AgentWorkOrderRecord,
   AiOperatingMode,
   AuditLogEntry,
   AuthIdentity,
@@ -30,6 +31,7 @@ import type {
 } from '../engine/types';
 import { formatBerlinDate } from '../engine/workflows';
 import { hermesApi } from '../services/api';
+import { MailAccountsSettingsSection } from './MailAccountsSettingsSection';
 import { NAV_ITEMS } from './navConfig';
 
 const CARD_CLASS =
@@ -59,6 +61,19 @@ export function HermesActivityView({
   const [queryArg, setQueryArg] = useState('Cyberport');
   const [mcpOutput, setMcpOutput] = useState<{ ok: boolean; payload: unknown } | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // V0.3 Persistent Autonomous Agent Work Orders
+  const [workOrders, setWorkOrders] = useState<AgentWorkOrderRecord[]>([]);
+  const [woTitle, setWoTitle] = useState('');
+  const [woDescription, setWoDescription] = useState('');
+  const [woScope, setWoScope] = useState<AgentWorkOrderRecord['permissionScope']>('tier1_only');
+
+  useEffect(() => {
+    void hermesApi
+      .listWorkOrders()
+      .then((res) => setWorkOrders(res.workOrders))
+      .catch(() => {});
+  }, []);
 
   const runTool = async () => {
     setBusy(true);
@@ -168,6 +183,122 @@ export function HermesActivityView({
               {JSON.stringify(mcpOutput.payload, null, 2)}
             </pre>
           </div>
+        )}
+      </section>
+
+      {/* V0.3 Autonomous Hermes Agent Work Orders */}
+      <section className={`${CARD_CLASS} p-4 sm:p-5 space-y-4`}>
+        <div>
+          <h2 className="text-[15px] font-display font-semibold text-[#1D1D1F] dark:text-[#F5F5F7]">
+            Autonome Hermes-Arbeitsaufträge ({workOrders.length})
+          </h2>
+          <p className="text-xs text-[#6E6E73] dark:text-[#98989D] mt-0.5">
+            Persistente Warteschlange mit atomarem Lease-Locking (<span className="font-mono">FOR UPDATE SKIP LOCKED</span>) für Recherche, Nachfass-Entwürfe und komplexe Sachbearbeitung ohne n8n.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs items-end">
+          <div className="sm:col-span-3">
+            <label htmlFor="wo-scope" className="block text-[#6E6E73] dark:text-[#98989D] mb-1 font-medium">
+              Berechtigungsrahmen
+            </label>
+            <select
+              id="wo-scope"
+              value={woScope}
+              onChange={(e) => setWoScope(e.target.value as AgentWorkOrderRecord['permissionScope'])}
+              className={INPUT_CLASS}
+            >
+              <option value="readonly">Nur Lesen (Recherche)</option>
+              <option value="tier1_only">Stufe 1 (Entwürfe & Notizen)</option>
+              <option value="tier2_with_approval">Stufe 2 (mit Freigabe)</option>
+            </select>
+          </div>
+          <div className="sm:col-span-3">
+            <label htmlFor="wo-title" className="block text-[#6E6E73] dark:text-[#98989D] mb-1 font-medium">
+              Titel
+            </label>
+            <input
+              id="wo-title"
+              type="text"
+              value={woTitle}
+              onChange={(e) => setWoTitle(e.target.value)}
+              placeholder="z. B. Retourenfrist prüfen"
+              className={INPUT_CLASS}
+            />
+          </div>
+          <div className="sm:col-span-4">
+            <label htmlFor="wo-instr" className="block text-[#6E6E73] dark:text-[#98989D] mb-1 font-medium">
+              Anweisung an Hermes Agent
+            </label>
+            <input
+              id="wo-instr"
+              type="text"
+              value={woDescription}
+              onChange={(e) => setWoDescription(e.target.value)}
+              placeholder="Kontext und gewünschtes Ergebnis…"
+              className={INPUT_CLASS}
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <button
+              type="button"
+              disabled={!woTitle.trim() || !woDescription.trim()}
+              onClick={async () => {
+                await hermesApi.createWorkOrder({
+                  permissionScope: woScope,
+                  title: woTitle.trim(),
+                  description: woDescription.trim(),
+                });
+                setWoTitle('');
+                setWoDescription('');
+                const refreshed = await hermesApi.listWorkOrders();
+                setWorkOrders(refreshed.workOrders);
+              }}
+              className="w-full min-h-[38px] px-3 rounded-xl bg-[#007AFF] dark:bg-[#0A84FF] text-white font-medium disabled:opacity-50"
+            >
+              Anlegen
+            </button>
+          </div>
+        </div>
+
+        {workOrders.length === 0 ? (
+          <div className="text-xs text-[#8E8E93]">Keine offenen oder abgeschlossenen Arbeitsaufträge vorhanden.</div>
+        ) : (
+          <ul className="divide-y divide-black/[0.06] dark:divide-white/[0.08] border-t border-black/[0.06] dark:border-white/[0.08] text-xs">
+            {workOrders.slice(0, 12).map((wo) => (
+              <li key={wo.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">
+                    {wo.title}{' '}
+                    <span className="font-mono text-[11px] text-[#8E8E93]">
+                      ({wo.permissionScope} · {wo.priority})
+                    </span>
+                  </div>
+                  <div className="text-[#6E6E73] dark:text-[#98989D]">
+                    {typeof wo.result?.summary === 'string' ? wo.result.summary : wo.description}
+                  </div>
+                  <div className="font-mono text-[11px] text-[#8E8E93] tabular-nums">
+                    Erstellt: {formatBerlinDate(wo.createdAt, true)}
+                    {wo.leaseOwner ? ` · Lease: ${wo.leaseOwner}` : ''}
+                    {wo.attempts > 0 ? ` · Versuche: ${wo.attempts}` : ''}
+                  </div>
+                </div>
+                <span
+                  className={`font-medium shrink-0 ${
+                    wo.status === 'completed'
+                      ? 'text-[#248A3D] dark:text-[#30D158]'
+                      : wo.status === 'failed'
+                      ? 'text-[#FF3B30] dark:text-[#FF453A]'
+                      : wo.status === 'claimed' || wo.status === 'in_progress'
+                      ? 'text-[#007AFF] dark:text-[#409CFF]'
+                      : 'text-[#D97706] dark:text-[#FF9F0A]'
+                  }`}
+                >
+                  {wo.status}
+                </span>
+              </li>
+            ))}
+          </ul>
         )}
       </section>
 
@@ -387,8 +518,12 @@ export function SystemStatusView({ state, onRetryJob, onRunMonitorSweep }: Syste
               <div className="space-y-1">
                 <div className="text-[13px] font-medium text-[#1D1D1F] dark:text-[#F5F5F7]">{job.payloadSummary}</div>
                 <div className="text-[#6E6E73] dark:text-[#98989D] font-mono">
-                  {job.kind} · Versuche: {job.attempts}/{job.maxAttempts} · {formatBerlinDate(job.updatedAt, true)}
+                  {job.kind} · Versuche: {job.attempts}/{job.maxAttempts}
+                  {job.deferredCount ? ` · Dienst-Pausen: ${job.deferredCount}` : ''} · {formatBerlinDate(job.updatedAt, true)}
                 </div>
+                {job.waitingReason && (
+                  <div className="text-[#007AFF] dark:text-[#409CFF]">{job.waitingReason}</div>
+                )}
                 {job.lastError && <div className="text-[#D97706] dark:text-[#FF9F0A]">{job.lastError}</div>}
                 {job.resultProof && (
                   <div className="text-[#248A3D] dark:text-[#30D158] font-mono text-[11px]">
@@ -404,11 +539,15 @@ export function SystemStatusView({ state, onRetryJob, onRunMonitorSweep }: Syste
                       ? 'text-[#248A3D] dark:text-[#30D158] font-medium'
                       : job.status === 'failed' || job.status === 'dead_letter'
                       ? 'text-[#FF3B30] dark:text-[#FF453A] font-medium'
+                      : job.status === 'waiting_for_service'
+                      ? 'text-[#007AFF] dark:text-[#409CFF] font-medium'
                       : 'text-[#D97706] dark:text-[#FF9F0A] font-medium'
                   }
                 >
                   {job.status === 'completed'
                     ? 'Verifiziert erledigt'
+                    : job.status === 'waiting_for_service'
+                    ? 'Wartet auf Dienst'
                     : job.status === 'queued'
                     ? 'Warteschlange'
                     : job.status === 'dead_letter'
@@ -499,10 +638,15 @@ export function SettingsView({
   const [cloudModel, setCloudModel] = useState(settings.cloudModel);
   const [vikunjaBaseUrl, setVikunjaBaseUrl] = useState(settings.vikunjaBaseUrl);
   const [vikunjaDefaultProjectId, setVikunjaDefaultProjectId] = useState(String(settings.vikunjaDefaultProjectId));
+  const [paperlessBaseUrl, setPaperlessBaseUrl] = useState(settings.paperlessBaseUrl ?? '');
+  const [immodockBaseUrl, setImmodockBaseUrl] = useState(settings.immodockBaseUrl ?? '');
+  const [telegramChatId, setTelegramChatId] = useState(settings.telegramChatId ?? '');
+  const [githubDefaultRepo, setGithubDefaultRepo] = useState(settings.githubDefaultRepo ?? 'noliflavue-ux/Tracker-Board');
 
   const [envStatus, setEnvStatus] = useState<EnvSecretStatus | null>(null);
   const [ollamaTestMsg, setOllamaTestMsg] = useState<string | null>(null);
   const [vikunjaTestMsg, setVikunjaTestMsg] = useState<string | null>(null);
+  const [directTestMsg, setDirectTestMsg] = useState<string | null>(null);
   const [restoreText, setRestoreText] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
@@ -525,6 +669,10 @@ export function SettingsView({
     setCloudModel(settings.cloudModel);
     setVikunjaBaseUrl(settings.vikunjaBaseUrl);
     setVikunjaDefaultProjectId(String(settings.vikunjaDefaultProjectId));
+    setPaperlessBaseUrl(settings.paperlessBaseUrl ?? '');
+    setImmodockBaseUrl(settings.immodockBaseUrl ?? '');
+    setTelegramChatId(settings.telegramChatId ?? '');
+    setGithubDefaultRepo(settings.githubDefaultRepo ?? 'noliflavue-ux/Tracker-Board');
   }, [settings]);
 
   useEffect(() => {
@@ -558,8 +706,12 @@ export function SettingsView({
         cloudModel: cloudModel.trim(),
         vikunjaBaseUrl: vikunjaBaseUrl.trim(),
         vikunjaDefaultProjectId: Math.max(1, Number(vikunjaDefaultProjectId) || 1),
+        paperlessBaseUrl: paperlessBaseUrl.trim(),
+        immodockBaseUrl: immodockBaseUrl.trim(),
+        telegramChatId: telegramChatId.trim(),
+        githubDefaultRepo: githubDefaultRepo.trim(),
       });
-      setStatusMsg('LLM- und Integrations-Endpunkte dauerhaft in der Datenbank gespeichert.');
+      setStatusMsg('Endpunkte und Integrationen dauerhaft in PostgreSQL gespeichert.');
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Speichern fehlgeschlagen.');
     }
@@ -757,6 +909,118 @@ export function SettingsView({
           </div>
         </div>
 
+        {/* Direct Native Tower Integrations (Paperless, ImmoDock, Telegram, GitHub) */}
+        <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.08] grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div className="space-y-1.5">
+            <label htmlFor="paperless-url" className="block font-medium text-[#3A3A3C] dark:text-[#D1D1D6]">
+              Paperless-ngx Base-URL (Dokumente · direkt)
+            </label>
+            <input
+              id="paperless-url"
+              type="url"
+              disabled={!isAdmin}
+              value={paperlessBaseUrl}
+              onChange={(e) => setPaperlessBaseUrl(e.target.value)}
+              placeholder="http://paperless-webserver:8000"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="immodock-url" className="block font-medium text-[#3A3A3C] dark:text-[#D1D1D6]">
+              ImmoDock Base-URL (Immobilien · direkt)
+            </label>
+            <input
+              id="immodock-url"
+              type="url"
+              disabled={!isAdmin}
+              value={immodockBaseUrl}
+              onChange={(e) => setImmodockBaseUrl(e.target.value)}
+              placeholder="http://immodock:8080"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="telegram-chat" className="block font-medium text-[#3A3A3C] dark:text-[#D1D1D6]">
+              Telegram Chat-ID (Briefing 19:00 & Freigaben)
+            </label>
+            <input
+              id="telegram-chat"
+              type="text"
+              disabled={!isAdmin}
+              value={telegramChatId}
+              onChange={(e) => setTelegramChatId(e.target.value)}
+              placeholder="123456789"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <label htmlFor="github-repo" className="block font-medium text-[#3A3A3C] dark:text-[#D1D1D6]">
+              GitHub Standard-Repository
+            </label>
+            <input
+              id="github-repo"
+              type="text"
+              disabled={!isAdmin}
+              value={githubDefaultRepo}
+              onChange={(e) => setGithubDefaultRepo(e.target.value)}
+              placeholder="noliflavue-ux/Tracker-Board"
+              className={`${INPUT_CLASS} font-mono`}
+            />
+          </div>
+
+          <div className="sm:col-span-2 flex flex-wrap items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={async () => {
+                setDirectTestMsg('Teste Paperless-ngx…');
+                const res = await hermesApi.testPaperless(paperlessBaseUrl);
+                setDirectTestMsg(
+                  res.reachable
+                    ? `Paperless OK (${res.latencyMs} ms · ${res.documentCount ?? 0} Dokumente)`
+                    : `Paperless: ${res.error ?? 'nicht erreichbar'}`
+                );
+              }}
+              className="min-h-[34px] px-3 rounded-xl bg-black/[0.05] dark:bg-white/[0.1] text-[#007AFF] dark:text-[#409CFF] font-medium"
+            >
+              Paperless testen
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setDirectTestMsg('Teste ImmoDock…');
+                const res = await hermesApi.testImmodock(immodockBaseUrl);
+                setDirectTestMsg(
+                  res.reachable ? `ImmoDock OK (${res.latencyMs} ms)` : `ImmoDock: ${res.error ?? 'nicht erreichbar'}`
+                );
+              }}
+              className="min-h-[34px] px-3 rounded-xl bg-black/[0.05] dark:bg-white/[0.1] text-[#007AFF] dark:text-[#409CFF] font-medium"
+            >
+              ImmoDock testen
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                setDirectTestMsg('Teste Telegram Bot-API…');
+                const res = await hermesApi.testTelegram();
+                setDirectTestMsg(
+                  res.reachable
+                    ? `Telegram Bot @${res.botUsername ?? '?'} erreichbar (${res.latencyMs} ms)`
+                    : `Telegram: ${res.error ?? 'nicht konfiguriert'}`
+                );
+              }}
+              className="min-h-[34px] px-3 rounded-xl bg-black/[0.05] dark:bg-white/[0.1] text-[#007AFF] dark:text-[#409CFF] font-medium"
+            >
+              Telegram testen
+            </button>
+          </div>
+          {directTestMsg && (
+            <div className="sm:col-span-2 text-[11px] font-mono text-[#6E6E73] dark:text-[#98989D]">{directTestMsg}</div>
+          )}
+        </div>
+
         {/* Read-only Server-side Secrets Status */}
         {envStatus && (
           <div className="pt-4 border-t border-black/[0.06] dark:border-white/[0.08] space-y-2 text-xs">
@@ -766,11 +1030,13 @@ export function SettingsView({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-[11px]">
               {[
                 ['Datenbank', envStatus.databaseLabel, envStatus.isProductionDatabase],
-                ['OLLAMA_API_TOKEN', envStatus.ollamaTokenConfigured ? 'gesetzt' : 'optional / ungesetzt', envStatus.ollamaTokenConfigured],
+                ['HERMES_CREDENTIALS_KEY (Mail AES)', envStatus.credentialsKeyConfigured ? 'gesetzt' : 'fehlt (Dev-Key aktiv)', envStatus.credentialsKeyConfigured],
                 ['VIKUNJA_API_TOKEN', envStatus.vikunjaTokenConfigured ? 'gesetzt' : 'fehlt', envStatus.vikunjaTokenConfigured],
-                ['VIKUNJA_WEBHOOK_SECRET', envStatus.vikunjaWebhookSecretConfigured ? 'gesetzt' : 'fehlt', envStatus.vikunjaWebhookSecretConfigured],
-                ['CLOUD_LLM_API_KEY', envStatus.cloudApiKeyConfigured ? 'gesetzt' : 'ungesetzt', envStatus.cloudApiKeyConfigured],
-                ['N8N_SERVICE_TOKEN', envStatus.n8nTokenConfigured ? 'gesetzt' : 'ungesetzt', envStatus.n8nTokenConfigured],
+                ['PAPERLESS_API_TOKEN', envStatus.paperlessTokenConfigured ? 'gesetzt' : 'fehlt', envStatus.paperlessTokenConfigured],
+                ['TELEGRAM_BOT_TOKEN', envStatus.telegramBotTokenConfigured ? 'gesetzt' : 'fehlt', envStatus.telegramBotTokenConfigured],
+                ['IMMODOCK_API_TOKEN', envStatus.immodockTokenConfigured ? 'gesetzt' : 'optional / ungesetzt', envStatus.immodockTokenConfigured],
+                ['GITHUB_TOKEN', envStatus.githubTokenConfigured ? 'gesetzt' : 'optional / ungesetzt', envStatus.githubTokenConfigured],
+                ['OLLAMA_API_TOKEN', envStatus.ollamaTokenConfigured ? 'gesetzt' : 'optional / ungesetzt', envStatus.ollamaTokenConfigured],
               ].map(([name, val, ok]) => (
                 <div
                   key={String(name)}
@@ -797,6 +1063,9 @@ export function SettingsView({
           </div>
         )}
       </section>
+
+      {/* Sub-Section 1b: Standalone IMAP & SMTP Mail Accounts */}
+      <MailAccountsSettingsSection isAdmin={isAdmin} onStatusMessage={setStatusMsg} />
 
       {/* Sub-Section 2: Local-First AI Mode & Security Switches */}
       <section className={`${CARD_CLASS} p-4 sm:p-5 space-y-5`}>

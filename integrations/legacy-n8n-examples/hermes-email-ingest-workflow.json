@@ -1,5 +1,5 @@
 {
-  "name": "Hermes Cockpit – E-Mail-Ingestion (IMAP → /api/ingest/email)",
+  "name": "Hermes Cockpit – Legacy Beispiel: E-Mail-Ingestion (IMAP → /api/ingest/email)",
   "nodes": [
     {
       "parameters": {
@@ -97,6 +97,6 @@
   },
   "meta": {
     "templateCredsSetupCompleted": false,
-    "instanceId": "hermes-cockpit-v0.2"
+    "instanceId": "hermes-cockpit-legacy-v0.2"
   }
 }

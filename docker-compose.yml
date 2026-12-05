@@ -1,16 +1,18 @@
 # ============================================================================
-# Hermes Cockpit V0.2 – Produktiv-Stack für selbstgehosteten Linux-Docker-Tower
+# Hermes Cockpit V0.3 – Eigenständiger Produktiv-Stack (OHNE n8n, OHNE Redis)
 # ============================================================================
-# Beinhaltet:
-#   - postgres (PostgreSQL 16 mit persistentem Volume & Healthcheck)
-#   - hermes-cockpit (Web-UI, REST-API, Standard-MCP /mcp)
-#   - hermes-worker (Autonomer Hintergrund-Worker für Job-Queue & Fristenüberwachung)
+# Minimaler 3-Container-Stack für selbstgehosteten Linux-Docker-Tower:
+#   1. hermes-postgres  (PostgreSQL 16 mit persistentem Volume & Healthcheck)
+#   2. hermes-cockpit   (Web-UI, REST-API, Standard-MCP /mcp)
+#   3. hermes-worker    (Autonomer Hintergrund-Worker: IMAP/SMTP-Connector,
+#                        PostgreSQL-Scheduler Europe/Berlin, Job-Queue, Monitoring)
 #
-# Vorhandene Tower-Dienste (Vikunja, n8n, Paperless-ngx, Ollama auf Mac mini)
-# werden über .env angebunden und NICHT doppelt gestartet.
+# KEIN n8n, KEIN Redis, KEIN Cloud SQL, KEIN Firebase erforderlich.
+# Bestehende Tower-Dienste (Vikunja, Paperless-ngx, ImmoDock, Ollama auf Mac mini)
+# werden direkt per .env angebunden und NICHT doppelt gestartet.
 
 services:
-  postgres:
+  hermes-postgres:
     image: postgres:16-alpine
     container_name: hermes-postgres
     restart: unless-stopped
@@ -35,22 +37,24 @@ services:
     container_name: hermes-cockpit
     restart: unless-stopped
     depends_on:
-      postgres:
+      hermes-postgres:
         condition: service_healthy
     ports:
       - "${PORT:-3000}:3000"
     environment:
       NODE_ENV: production
       PORT: 3000
+      TZ: Europe/Berlin
       HERMES_DATA_MODE: ${HERMES_DATA_MODE:-production}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hermes_cockpit}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@hermes-postgres:5432/${POSTGRES_DB:-hermes_cockpit}
       EMBEDDED_WORKER: "false"
+      HERMES_CREDENTIALS_KEY: ${HERMES_CREDENTIALS_KEY:?Bitte HERMES_CREDENTIALS_KEY (32+ Zeichen) in .env setzen}
+      HERMES_CREDENTIALS_KEY_PREVIOUS: ${HERMES_CREDENTIALS_KEY_PREVIOUS:-}
       HERMES_ADMIN_USERNAME: ${HERMES_ADMIN_USERNAME:-admin}
       HERMES_ADMIN_PASSWORD: ${HERMES_ADMIN_PASSWORD:-}
       HERMES_SESSION_TTL_HOURS: ${HERMES_SESSION_TTL_HOURS:-24}
       HERMES_ADMIN_TOKEN: ${HERMES_ADMIN_TOKEN:-}
       HERMES_AGENT_TOKEN: ${HERMES_AGENT_TOKEN:-}
-      N8N_SERVICE_TOKEN: ${N8N_SERVICE_TOKEN:-}
       READONLY_INTEGRATION_TOKEN: ${READONLY_INTEGRATION_TOKEN:-}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_API_TOKEN: ${OLLAMA_API_TOKEN:-}
@@ -59,6 +63,12 @@ services:
       VIKUNJA_WEBHOOK_SECRET: ${VIKUNJA_WEBHOOK_SECRET:-}
       PAPERLESS_BASE_URL: ${PAPERLESS_BASE_URL:-}
       PAPERLESS_API_TOKEN: ${PAPERLESS_API_TOKEN:-}
+      IMMODOCK_BASE_URL: ${IMMODOCK_BASE_URL:-}
+      IMMODOCK_API_TOKEN: ${IMMODOCK_API_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -77,20 +87,32 @@ services:
     restart: unless-stopped
     command: ["npx", "tsx", "worker.ts"]
     depends_on:
-      postgres:
+      hermes-postgres:
         condition: service_healthy
       hermes-cockpit:
         condition: service_healthy
     environment:
       NODE_ENV: production
+      TZ: Europe/Berlin
       HERMES_DATA_MODE: ${HERMES_DATA_MODE:-production}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-hermes_cockpit}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-hermes}:${POSTGRES_PASSWORD}@hermes-postgres:5432/${POSTGRES_DB:-hermes_cockpit}
+      HERMES_CREDENTIALS_KEY: ${HERMES_CREDENTIALS_KEY:?Bitte HERMES_CREDENTIALS_KEY (32+ Zeichen) in .env setzen}
+      HERMES_CREDENTIALS_KEY_PREVIOUS: ${HERMES_CREDENTIALS_KEY_PREVIOUS:-}
       WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-5000}
+      SCHEDULER_INTERVAL_MS: ${SCHEDULER_INTERVAL_MS:-30000}
       MONITOR_INTERVAL_MS: ${MONITOR_INTERVAL_MS:-60000}
+      IMAP_IDLE_ENABLED: ${IMAP_IDLE_ENABLED:-true}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_API_TOKEN: ${OLLAMA_API_TOKEN:-}
       VIKUNJA_BASE_URL: ${VIKUNJA_BASE_URL:-}
       VIKUNJA_API_TOKEN: ${VIKUNJA_API_TOKEN:-}
+      PAPERLESS_BASE_URL: ${PAPERLESS_BASE_URL:-}
+      PAPERLESS_API_TOKEN: ${PAPERLESS_API_TOKEN:-}
+      IMMODOCK_BASE_URL: ${IMMODOCK_BASE_URL:-}
+      IMMODOCK_API_TOKEN: ${IMMODOCK_API_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
